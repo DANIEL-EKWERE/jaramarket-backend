@@ -66,7 +66,7 @@ def notifications_mark_all_read_view(request):
 AUDIENCES = [
     ("customers", "Customers", Roles.CUSTOMER),
     ("vendors", "Vendors", Roles.VENDOR),
-    ("riders", "Logistics riders", Roles.LOGISTICS),
+    ("riders", "Riders", Roles.RIDER),
     ("everyone", "Everyone (customers, vendors and riders)", None),
 ]
 _AUDIENCE_ROLES = {a[0]: a[2] for a in AUDIENCES}
@@ -82,7 +82,7 @@ def _audience_queryset(request, audience, state_id=None):
     qs = User.objects.filter(is_active=True)
     role = _AUDIENCE_ROLES.get(audience, "__missing__")
     if role is None:                       # "everyone"
-        qs = qs.filter(role__in=[Roles.CUSTOMER, Roles.VENDOR, Roles.LOGISTICS])
+        qs = qs.filter(role__in=[Roles.CUSTOMER, Roles.VENDOR, Roles.RIDER])
     elif role == "__missing__":
         return User.objects.none()
     else:

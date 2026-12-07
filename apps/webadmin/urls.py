@@ -24,6 +24,13 @@ urlpatterns = [
     path("orders/<int:order_id>/complete", orders.order_complete_view, name="order_complete"),
     path("orders/<int:order_id>/received", orders.order_mark_received_view, name="order_mark_received"),
     path("logistics", orders.logistics_queue_view, name="logistics_queue"),
+    path("logistics/active", orders.logistics_active_view, name="logistics_active"),
+    path("logistics/map", orders.logistics_map_view, name="logistics_map"),
+    path("logistics/map/feed", orders.rider_positions_feed, name="rider_positions_feed"),
+    path("logistics/exceptions", orders.logistics_exceptions_view, name="logistics_exceptions"),
+    path("logistics/riders", orders.logistics_riders_view, name="logistics_riders"),
+    path("logistics/riders/<int:user_id>/verify", orders.rider_verify_view, name="rider_verify"),
+    path("logistics/deliveries/<int:delivery_id>/revoke", orders.delivery_revoke_view, name="delivery_revoke"),
     path("orders/<int:order_id>/assign-rider", orders.order_assign_rider_view, name="order_assign_rider"),
     path("orders/<int:order_id>/dispatch", orders.order_dispatch_view, name="order_dispatch"),
 

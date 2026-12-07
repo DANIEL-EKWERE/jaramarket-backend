@@ -1,4 +1,5 @@
 from django.urls import path
+from . import rider_views as rv
 from . import views as v
 
 urlpatterns = [
@@ -17,5 +18,17 @@ urlpatterns = [
     path("vendor/orders/<int:item_id>", v.vendor_order_item),
     path("vendor/orders/item/<int:item_id>/decision", v.vendor_decide),
     path("vendor/orders/item/<int:item_id>/deliver", v.vendor_deliver),
+    # ── Rider app (ryda) ──
+    path("rider/me", rv.rider_me),
+    path("rider/online", rv.rider_set_online),
+    path("rider/location", rv.rider_update_location),
+    path("rider/deliveries/pool", rv.rider_pool),
+    path("rider/deliveries/active", rv.rider_active),
+    path("rider/deliveries/history", rv.rider_history),
+    path("rider/deliveries/<int:delivery_id>/accept", rv.rider_accept),
+    path("rider/deliveries/<int:delivery_id>/pickup", rv.rider_confirm_pickup),
+    path("rider/deliveries/<int:delivery_id>/delivered", rv.rider_confirm_delivery),
+    path("rider/deliveries/<int:delivery_id>/failed", rv.rider_report_failure),
+
     path("settings", v.settings_view),
 ]

@@ -1,0 +1,175 @@
+{% extends "webadmin/base.html" %}
+{% block page_title %}Live Riders{% endblock %}
+{% block extra_head %}
+{# Leaflet + OpenStreetMap, matching the maps choice in the customer app --
+   no Google Maps key to buy or rotate. #}
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<style>
+    #rider-map { height: calc(100vh - 230px); min-height: 440px; border-radius: 14px; }
+    .rider-pin {
+        display:flex; align-items:center; justify-content:center;
+        width:34px; height:34px; border-radius:50%;
+        border:3px solid #fff; box-shadow:0 2px 8px rgba(15,23,42,.35);
+        font-size:15px;
+    }
+    .pin-available  { background:#10b981; }
+    .pin-collecting { background:#f59e0b; }
+    .pin-delivering { background:#3b82f6; }
+    .pin-stale      { background:#94a3b8; }
+    .leaflet-popup-content { margin: 12px 14px; font-size: 13px; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
+    <div class="w-full px-6 lg:px-8 py-4 flex items-center justify-between">
+        <div>
+            <div class="breadcrumb"><span>Logistics</span><svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg><span class="text-slate-600 font-medium">Live Riders</span></div>
+            <h1 class="page-title">Live Riders</h1>
+        </div>
+        <div class="flex items-center gap-2 text-xs">
+            <span id="map-status" class="text-slate-400">Connecting&hellip;</span>
+            <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+        </div>
+    </div>
+</div>
+
+<div class="w-full px-6 lg:px-8 py-6 space-y-4">
+    <div class="flex flex-wrap items-center gap-4 text-xs text-slate-600">
+        <span class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-emerald-500"></span> Available</span>
+        <span class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-amber-500"></span> Collecting from hub</span>
+        <span class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-blue-500"></span> Delivering</span>
+        <span class="flex items-center gap-2"><span class="w-3 h-3 rounded-full bg-slate-400"></span> Position is stale</span>
+        <span class="ml-auto text-slate-400">Only riders who are online or carrying a delivery appear here.</span>
+    </div>
+
+    <div class="card p-3"><div id="rider-map"></div></div>
+
+    <div id="no-riders" class="card p-10 text-center hidden">
+        <p class="text-sm font-semibold text-slate-700">No riders to show</p>
+        <p class="text-xs text-slate-400 mt-1">Nobody is online or carrying a delivery right now.</p>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+(function () {
+    const FEED = "{% url 'webadmin:rider_positions_feed' %}";
+    const REFRESH_MS = 10000;
+    // A fix older than this is drawn grey: a stale position presented as
+    // live is worse than no position at all.
+    const STALE_SECONDS = 600;
+
+    const map = L.map('rider-map', { zoomControl: true })
+        .setView([9.0820, 8.6753], 6);   // Nigeria, until we have a rider
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors',
+    }).addTo(map);
+
+    const markers = new Map();
+    let fitted = false;
+    const statusEl = document.getElementById('map-status');
+    const emptyEl = document.getElementById('no-riders');
+
+    function icon(state, stale) {
+        const cls = stale ? 'pin-stale' : 'pin-' + state;
+        return L.divIcon({
+            className: '',
+            html: `<div class="rider-pin ${cls}">&#128666;</div>`,
+            iconSize: [34, 34],
+            iconAnchor: [17, 17],
+        });
+    }
+
+    function ageLabel(seconds) {
+        if (seconds === null || seconds === undefined) return 'unknown';
+        if (seconds < 60) return seconds + 's ago';
+        if (seconds < 3600) return Math.floor(seconds / 60) + ' min ago';
+        return Math.floor(seconds / 3600) + 'h ago';
+    }
+
+    function popup(rider, stale) {
+        const job = rider.reference
+            ? `<div>Carrying <strong>${rider.reference}</strong></div>`
+            : '<div class="text-slate-400">No active delivery</div>';
+        const warn = stale
+            ? '<div style="color:#b45309">Position may be out of date</div>'
+            : '';
+        return `<div style="min-width:180px">
+            <div style="font-weight:700;margin-bottom:4px">${rider.name}</div>
+            ${job}
+            <div class="text-slate-500">${rider.vehicle}</div>
+            <div class="text-slate-500">Last fix ${ageLabel(rider.age_seconds)}</div>
+            ${warn}
+            ${rider.phone ? `<a href="tel:${rider.phone}">${rider.phone}</a>` : ''}
+        </div>`;
+    }
+
+    async function refresh() {
+        try {
+            const response = await fetch(FEED, {
+                headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                credentials: 'same-origin',
+            });
+            if (!response.ok ||
+                !(response.headers.get('content-type') || '').includes('json')) {
+                throw new Error('bad response');
+            }
+            const data = await response.json();
+            const seen = new Set();
+            const bounds = [];
+
+            (data.riders || []).forEach((rider) => {
+                const stale = rider.age_seconds === null ||
+                              rider.age_seconds > STALE_SECONDS;
+                const latlng = [rider.latitude, rider.longitude];
+                seen.add(rider.rider_id);
+                bounds.push(latlng);
+
+                let marker = markers.get(rider.rider_id);
+                if (marker) {
+                    marker.setLatLng(latlng);
+                    marker.setIcon(icon(rider.state, stale));
+                } else {
+                    marker = L.marker(latlng, { icon: icon(rider.state, stale) })
+                        .addTo(map);
+                    markers.set(rider.rider_id, marker);
+                }
+                marker.bindPopup(popup(rider, stale));
+            });
+
+            // Drop anyone who went offline rather than leaving a ghost pin.
+            markers.forEach((marker, id) => {
+                if (!seen.has(id)) {
+                    map.removeLayer(marker);
+                    markers.delete(id);
+                }
+            });
+
+            emptyEl.classList.toggle('hidden', bounds.length > 0);
+            if (!fitted && bounds.length) {
+                map.fitBounds(bounds, { padding: [60, 60], maxZoom: 15 });
+                fitted = true;
+            }
+            statusEl.textContent = bounds.length
+                ? `${bounds.length} rider(s) · updated just now`
+                : 'No riders online';
+        } catch (e) {
+            statusEl.textContent = 'Reconnecting…';
+        }
+    }
+
+    refresh();
+    const timer = setInterval(() => {
+        // A hidden tab polling every ten seconds is pure waste.
+        if (!document.hidden) refresh();
+    }, REFRESH_MS);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) refresh();
+    });
+    window.addEventListener('beforeunload', () => clearInterval(timer));
+})();
+</script>
+{% endblock %}

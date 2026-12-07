@@ -1,0 +1,140 @@
+{% extends "webadmin/base.html" %}
+{% block page_title %}Dispatch Exceptions{% endblock %}
+{% block content %}
+<div class="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
+    <div class="w-full px-6 lg:px-8 py-4">
+        <div class="breadcrumb"><span>Logistics</span><svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg><span class="text-slate-600 font-medium">Exceptions</span></div>
+        <h1 class="page-title">Exceptions</h1>
+        <p class="text-xs text-slate-500 mt-1">Everything that needs a person. Empty is good.</p>
+    </div>
+</div>
+
+<div class="w-full px-6 lg:px-8 py-6 space-y-5">
+    <div class="flex gap-2 text-xs">
+        <a href="{% url 'webadmin:logistics_active' %}" class="btn-secondary">Active</a>
+        <a href="{% url 'webadmin:logistics_map' %}" class="btn-secondary">Live map</a>
+        <a href="{% url 'webadmin:logistics_riders' %}" class="btn-secondary">Riders</a>
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div class="card p-5 {% if unclaimed %}border-l-4 border-amber-500{% endif %}">
+            <p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Nobody has taken</p>
+            <p class="text-3xl font-bold {% if unclaimed %}text-amber-600{% else %}text-slate-900{% endif %} mt-1.5">{{ unclaimed|length }}</p>
+            <p class="text-[11px] text-slate-400 mt-1">Waiting over {{ unclaimed_after }} minutes</p>
+        </div>
+        <div class="card p-5 {% if stale %}border-l-4 border-amber-500{% endif %}">
+            <p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Position gone quiet</p>
+            <p class="text-3xl font-bold {% if stale %}text-amber-600{% else %}text-slate-900{% endif %} mt-1.5">{{ stale|length }}</p>
+            <p class="text-[11px] text-slate-400 mt-1">Carrying, but no fix for 15+ min</p>
+        </div>
+        <div class="card p-5 {% if failed %}border-l-4 border-rose-500{% endif %}">
+            <p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Failed deliveries</p>
+            <p class="text-3xl font-bold {% if failed %}text-rose-600{% else %}text-slate-900{% endif %} mt-1.5">{{ failed|length }}</p>
+            <p class="text-[11px] text-slate-400 mt-1">Reported by a rider</p>
+        </div>
+    </div>
+
+    <div class="card overflow-hidden">
+        <div class="px-6 py-4 border-b border-slate-100 bg-slate-50/60">
+            <h2 class="text-sm font-semibold text-slate-800">Unclaimed in the pool</h2>
+            <p class="text-[11px] text-slate-500 mt-0.5">Approved, consolidated, and no rider has picked it up. Assign one by hand.</p>
+        </div>
+        <table class="admin-table w-full">
+            <thead><tr><th>Order</th><th>Destination</th><th>Waiting since</th><th class="text-right">Action</th></tr></thead>
+            <tbody class="divide-y divide-slate-50">
+            {% for delivery in unclaimed %}
+                <tr>
+                    <td class="font-mono text-xs">{{ delivery.order.reference }}</td>
+                    <td class="text-xs text-slate-600">{{ delivery.order.address.lga.name|default:"-" }}</td>
+                    <td class="text-xs text-amber-600 font-semibold">{{ delivery.created_at|timesince }} ago</td>
+                    <td class="text-right">
+                        <a href="{% url 'webadmin:logistics_queue' %}" class="btn-edit">Assign</a>
+                    </td>
+                </tr>
+            {% empty %}
+                <tr><td colspan="4" class="text-center text-slate-400 py-10">Nothing sitting unclaimed.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <div class="card overflow-hidden">
+        <div class="px-6 py-4 border-b border-slate-100 bg-slate-50/60">
+            <h2 class="text-sm font-semibold text-slate-800">Riders we have lost sight of</h2>
+            <p class="text-[11px] text-slate-500 mt-0.5">Carrying a delivery but their phone has not reported a position recently. Usually a flat battery or no signal &mdash; worth a call.</p>
+        </div>
+        <table class="admin-table w-full">
+            <thead><tr><th>Rider</th><th>Order</th><th>Last fix</th><th class="text-right">Action</th></tr></thead>
+            <tbody class="divide-y divide-slate-50">
+            {% for row in stale %}
+                <tr>
+                    <td class="font-medium text-slate-800">{{ row.delivery.rider.name }}</td>
+                    <td class="font-mono text-xs">{{ row.delivery.order.reference }}</td>
+                    <td class="text-xs text-amber-600 font-semibold">
+                        {% if row.minutes is None %}never reported{% else %}{{ row.minutes }} min ago{% endif %}
+                    </td>
+                    <td class="text-right">
+                        {% if row.delivery.rider.phone_number %}
+                        <a href="tel:{{ row.delivery.rider.phone_number }}" class="btn-edit">Call</a>
+                        {% endif %}
+                        <form method="post" action="{% url 'webadmin:delivery_revoke' row.delivery.id %}" class="inline"
+                              data-confirm="Take this delivery back and return it to the pool?">
+                            {% csrf_token %}
+                            <input type="hidden" name="next" value="{% url 'webadmin:logistics_exceptions' %}">
+                            <button class="btn-edit">Revoke</button>
+                        </form>
+                    </td>
+                </tr>
+            {% empty %}
+                <tr><td colspan="4" class="text-center text-slate-400 py-10">Every rider on a job is reporting in.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <div class="card overflow-hidden">
+        <div class="px-6 py-4 border-b border-slate-100 bg-slate-50/60">
+            <h2 class="text-sm font-semibold text-slate-800">Failed deliveries</h2>
+        </div>
+        <table class="admin-table w-full">
+            <thead><tr><th>Order</th><th>Rider</th><th>Reason</th><th>When</th></tr></thead>
+            <tbody class="divide-y divide-slate-50">
+            {% for delivery in failed %}
+                <tr>
+                    <td class="font-mono text-xs">{{ delivery.order.reference }}</td>
+                    <td class="text-slate-700">{{ delivery.rider.name|default:"-" }}</td>
+                    <td class="text-xs text-rose-700">{{ delivery.failure_reason|default:"-" }}</td>
+                    <td class="text-xs text-slate-400">{{ delivery.updated_at|timesince }} ago</td>
+                </tr>
+            {% empty %}
+                <tr><td colspan="4" class="text-center text-slate-400 py-10">No failed deliveries.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <div class="card overflow-hidden">
+        <div class="px-6 py-4 border-b border-slate-100 bg-slate-50/60">
+            <h2 class="text-sm font-semibold text-slate-800">Audit trail</h2>
+            <p class="text-[11px] text-slate-500 mt-0.5">Revocations and failures, newest first. Append-only.</p>
+        </div>
+        <table class="admin-table w-full">
+            <thead><tr><th>When</th><th>Order</th><th>Event</th><th>Rider</th><th>By</th><th>Reason</th></tr></thead>
+            <tbody class="divide-y divide-slate-50">
+            {% for event in reassigned %}
+                <tr>
+                    <td class="text-xs text-slate-400">{{ event.created_at|timesince }} ago</td>
+                    <td class="font-mono text-xs">{{ event.delivery.order.reference }}</td>
+                    <td class="text-xs">{{ event.event_type }}</td>
+                    <td class="text-xs text-slate-600">{{ event.rider.name|default:"-" }}</td>
+                    <td class="text-xs text-slate-600">{{ event.performed_by.name|default:"system" }}</td>
+                    <td class="text-xs text-slate-500">{{ event.reason|default:"-" }}</td>
+                </tr>
+            {% empty %}
+                <tr><td colspan="6" class="text-center text-slate-400 py-10">Nothing recorded yet.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

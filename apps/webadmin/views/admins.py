@@ -21,7 +21,7 @@ from ..permissions_ui import apply_permissions, permission_groups
 # state/LGA/address. Customers and vendors are never created here.
 STAFF_ROLES = [
     Roles.ADMIN, Roles.SUPER_ADMIN, Roles.STATE_ADMIN, Roles.VENDOR_MANAGER,
-    Roles.ACCOUNTS, Roles.AUDIT, Roles.LOGISTICS, Roles.QA,
+    Roles.ACCOUNTS, Roles.AUDIT, Roles.LOGISTICS, Roles.QA, Roles.RIDER,
 ]
 ROLE_LABELS = dict(Roles.CHOICES)
 

@@ -15,6 +15,7 @@ Money-path fidelity notes:
 from ._base import OTP_TTL_MINUTES, ORDER_TYPE, USER_TYPE, _d, _setting, issue_tokens
 from .auth import LoginService, UserRegistrationService
 from .order import OrderService, TransactionLogService, get_commission, models_q_max
+from .rider import RiderDispatchService
 from .payment import Flutterwave, HandlePaystackWebhookService, Paystack, PaymentGateway
 from .sms import Termii
 from .wallet import WalletService
@@ -26,6 +27,8 @@ __all__ = [
     "UserRegistrationService", "LoginService",
     # order
     "TransactionLogService", "OrderService", "get_commission", "models_q_max",
+    # rider dispatch
+    "RiderDispatchService",
     # payment
     "PaymentGateway", "Paystack", "Flutterwave", "HandlePaystackWebhookService",
     # wallet

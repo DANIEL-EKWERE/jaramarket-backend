@@ -8,10 +8,11 @@ from django.core.paginator import Paginator
 from django.db.models import Q
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
 from django.views.decorators.http import require_POST
 
 from api.services import OrderService
-from apps.accounts.models import Roles
+from apps.accounts.models import Roles, User
 from apps.orders.models import Order, OrderItem
 from ..decorators import perm_required
 from ..scoping import ensure_in_scope, scope
@@ -99,7 +100,7 @@ def logistics_queue_view(request):
         order.delivery_row = getattr(order, "delivery", None)
     return render(request, "webadmin/orders/logistics.html", {
         "page": page,
-        "riders": User.objects.filter(role=Roles.LOGISTICS, is_active=True).order_by("firstname"),
+        "riders": User.objects.filter(role=Roles.RIDER, is_active=True).order_by("firstname"),
         "awaiting": scope(Order.objects.filter(status="completed"), request, "address__state_id").count(),
         "in_transit": scope(Order.objects.filter(status="in_transit"), request, "address__state_id").count(),
     })
@@ -263,3 +264,225 @@ def order_item_manual_assign_view(request, item_id):
     except ValueError as e:
         messages.error(request, str(e))
     return redirect("webadmin:orders_manual_queue")
+
+
+# ── Rider dispatch desk ─────────────────────────────────────────────────────
+# Three views the logistics manager runs the day from: who is carrying what,
+# where they are, and what has gone wrong. Riders themselves never reach any
+# of this -- RIDER is outside ADMIN_ROLES and holds no permission slugs.
+
+def _rider_svc():
+    from api.services.rider import RiderDispatchService
+    return RiderDispatchService()
+
+
+@perm_required("view_logistics")
+def logistics_active_view(request):
+    """Every delivery currently in someone's hands."""
+    from apps.orders.models import Delivery
+
+    qs = (Delivery.objects
+          .filter(status__in=(Delivery.ASSIGNED, Delivery.IN_TRANSIT))
+          .select_related("order", "order__user", "order__address",
+                          "order__address__lga", "order__address__state",
+                          "rider", "rider__location")
+          .order_by("assigned_at"))
+    qs = scope(qs, request, "order__address__state_id")
+
+    now = timezone.now()
+    rows = []
+    for delivery in qs:
+        location = getattr(delivery.rider, "location", None) if delivery.rider else None
+        stale_minutes = None
+        if location and location.recorded_at:
+            stale_minutes = int((now - location.recorded_at).total_seconds() // 60)
+        rows.append({
+            "delivery": delivery,
+            "location": location,
+            # How old the last fix is. Shown explicitly so nobody mistakes a
+            # three-hour-old position for where the rider is now.
+            "stale_minutes": stale_minutes,
+            "carrying_minutes": (
+                int((now - delivery.assigned_at).total_seconds() // 60)
+                if delivery.assigned_at else None),
+        })
+
+    return render(request, "webadmin/orders/logistics_active.html", {
+        "rows": rows,
+        "riders": User.objects.filter(role=Roles.RIDER, is_active=True)
+                              .order_by("firstname"),
+    })
+
+
+@perm_required("view_logistics")
+def logistics_map_view(request):
+    return render(request, "webadmin/orders/logistics_map.html")
+
+
+@perm_required("view_logistics")
+def rider_positions_feed(request):
+    """Rider positions as JSON, polled by the live map.
+
+    Only riders who are online or carrying something are returned: plotting
+    an off-duty rider's last known position would be both useless and an
+    unreasonable thing to do to them.
+    """
+    from django.http import JsonResponse
+    from apps.orders.models import Delivery, RiderProfile
+
+    now = timezone.now()
+    profiles = (RiderProfile.objects
+                .filter(user__is_active=True)
+                .select_related("user", "user__location"))
+
+    active = {d.rider_id: d for d in Delivery.objects
+              .filter(status__in=(Delivery.ASSIGNED, Delivery.IN_TRANSIT),
+                      rider__isnull=False)
+              .select_related("order")}
+
+    out = []
+    for profile in profiles:
+        delivery = active.get(profile.user_id)
+        if not profile.is_online and delivery is None:
+            continue
+        location = getattr(profile.user, "location", None)
+        if location is None:
+            continue
+        age = (int((now - location.recorded_at).total_seconds())
+               if location.recorded_at else None)
+        if delivery is None:
+            state = "available"
+        elif delivery.status == Delivery.IN_TRANSIT:
+            state = "delivering"
+        else:
+            state = "collecting"
+        out.append({
+            "rider_id": profile.user_id,
+            "name": profile.user.name or profile.user.email,
+            "phone": profile.user.phone_number,
+            "vehicle": profile.vehicle_type,
+            "state": state,
+            "latitude": float(location.latitude),
+            "longitude": float(location.longitude),
+            "age_seconds": age,
+            "reference": delivery.order.reference if delivery else None,
+            "delivery_id": delivery.id if delivery else None,
+        })
+    return JsonResponse({"riders": out,
+                         "generated_at": now.isoformat()})
+
+
+@perm_required("view_logistics")
+def logistics_exceptions_view(request):
+    """Everything that needs a human.
+
+    Deliberately one screen rather than alerts scattered across the app: a
+    dispatch desk needs a single place that answers "is anything wrong?".
+    """
+    from datetime import timedelta
+    from apps.orders.models import Delivery, DeliveryEvent
+
+    now = timezone.now()
+    unclaimed_after = int(request.GET.get("unclaimed_minutes", 20))
+
+    pool = scope(Delivery.objects.filter(status=Delivery.AVAILABLE),
+                 request, "order__address__state_id")
+    unclaimed = [d for d in pool.select_related("order", "order__address",
+                                                "order__address__lga")
+                 if d.created_at
+                 and (now - d.created_at) > timedelta(minutes=unclaimed_after)]
+
+    failed = scope(
+        Delivery.objects.filter(status=Delivery.FAILED),
+        request, "order__address__state_id").select_related(
+            "order", "rider").order_by("-updated_at")[:25]
+
+    # A rider carrying something whose position has gone quiet.
+    stale = []
+    carrying = scope(
+        Delivery.objects.filter(status__in=(Delivery.ASSIGNED,
+                                            Delivery.IN_TRANSIT),
+                                rider__isnull=False),
+        request, "order__address__state_id").select_related(
+            "order", "rider", "rider__location")
+    for delivery in carrying:
+        location = getattr(delivery.rider, "location", None)
+        minutes = None
+        if location and location.recorded_at:
+            minutes = int((now - location.recorded_at).total_seconds() // 60)
+        if minutes is None or minutes > 15:
+            stale.append({"delivery": delivery, "minutes": minutes})
+
+    reassigned = (DeliveryEvent.objects
+                  .filter(event_type__in=("assignment_revoked",
+                                          "delivery_failed"))
+                  .select_related("delivery", "delivery__order", "rider",
+                                  "performed_by")
+                  .order_by("-created_at")[:25])
+
+    return render(request, "webadmin/orders/logistics_exceptions.html", {
+        "unclaimed": unclaimed,
+        "unclaimed_after": unclaimed_after,
+        "failed": failed,
+        "stale": stale,
+        "reassigned": reassigned,
+        "riders": User.objects.filter(role=Roles.RIDER, is_active=True)
+                              .order_by("firstname"),
+    })
+
+
+@require_POST
+@perm_required("manage_orders")
+def delivery_revoke_view(request, delivery_id):
+    try:
+        _rider_svc().revoke(request.user, delivery_id,
+                            reason=request.POST.get("reason") or None)
+        messages.success(request, "Taken off the rider and returned to the pool.")
+    except ValueError as e:
+        messages.error(request, str(e))
+    return redirect(request.POST.get("next") or "webadmin:logistics_active")
+
+
+@require_POST
+@perm_required("manage_users")
+def rider_verify_view(request, user_id):
+    """Approve a rider so they may go online and take work."""
+    from apps.orders.models import RiderProfile
+
+    rider = get_object_or_404(User, id=user_id, role=Roles.RIDER)
+    profile, _ = RiderProfile.objects.get_or_create(user=rider)
+    profile.is_verified = request.POST.get("verified") == "1"
+    profile.save(update_fields=["is_verified", "updated_at"])
+    messages.success(
+        request,
+        f"{rider.name} {'verified' if profile.is_verified else 'unverified'}.")
+    return redirect(request.POST.get("next") or "webadmin:logistics_riders")
+
+
+@perm_required("view_logistics")
+def logistics_riders_view(request):
+    """The rider roster: who exists, who is verified, who is working."""
+    from apps.orders.models import Delivery, RiderProfile
+
+    riders = (User.objects.filter(role=Roles.RIDER)
+              .select_related("rider_profile", "location")
+              .order_by("firstname"))
+    riders = scope(riders, request, "state_id")
+
+    active = {d.rider_id: d for d in
+              Delivery.objects.filter(status__in=(Delivery.ASSIGNED,
+                                                  Delivery.IN_TRANSIT))}
+    rows = []
+    for rider in riders:
+        profile = getattr(rider, "rider_profile", None)
+        if profile is None:
+            profile = RiderProfile.objects.create(user=rider)
+        rows.append({
+            "rider": rider,
+            "profile": profile,
+            "active": active.get(rider.id),
+            "completed": Delivery.objects.filter(
+                rider=rider, status=Delivery.DELIVERED).count(),
+        })
+    return render(request, "webadmin/orders/logistics_riders.html",
+                  {"rows": rows})

@@ -579,11 +579,18 @@ class OrderService:
         return item
 
     def _logistics_order(self, user, order_id, allowed_statuses):
-        if user.role not in Roles.ADMIN_ROLES:
-            raise ValueError("Logistics or admin access required.")
         order = Order.objects.filter(id=order_id).first()
         if not order:
             raise ValueError("Order not found")
+        # A manager runs the dispatch desk; the rider actually carrying the
+        # order may also move it along, but only their OWN order. Riders are
+        # outside ADMIN_ROLES by design, so without this the rider app could
+        # not confirm its own pickup.
+        if user.role not in Roles.ADMIN_ROLES:
+            carrying = getattr(order, "delivery", None)
+            if not (user.role == Roles.RIDER and carrying
+                    and carrying.rider_id == user.id):
+                raise ValueError("Logistics or admin access required.")
         if order.status not in allowed_statuses:
             raise ValueError(
                 f"Order #{order.reference} is '{order.status}' — it must be "
@@ -600,8 +607,8 @@ class OrderService:
         rider = User.objects.filter(id=rider_id, is_active=True).first()
         if not rider:
             raise ValueError("Rider not found.")
-        if rider.role != Roles.LOGISTICS:
-            raise ValueError("That user is not a logistics rider.")
+        if rider.role != Roles.RIDER:
+            raise ValueError("That user is not a rider.")
 
         delivery, _ = Delivery.objects.get_or_create(order=order)
         if delivery.status == Delivery.DELIVERED:
@@ -825,6 +832,18 @@ class OrderService:
             assurance_at=timezone.now(), pass_quality_assurance=True)
         from ..notifications import order_status_notification
         order_status_notification(order.user, order, "completed")
+
+        # Approval is the hand-off to logistics: the goods are consolidated
+        # at the hub, so the delivery becomes claimable by a rider. Created
+        # here rather than on a timer so the pool can never lag approval.
+        from apps.orders.models import Delivery
+        delivery, created = Delivery.objects.get_or_create(
+            order=order, defaults={"status": Delivery.AVAILABLE})
+        if created:
+            from .rider import RiderDispatchService
+            service = RiderDispatchService()
+            service.issue_code(delivery)
+            service._record(delivery, "entered_pool", performed_by=qa_user)
 
         from ..notifications import wallet_notification
         from apps.accounts.models import User as _User

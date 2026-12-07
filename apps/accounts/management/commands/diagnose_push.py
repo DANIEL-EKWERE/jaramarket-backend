@@ -55,7 +55,7 @@ class Command(BaseCommand):
         total = User.objects.count()
         registered = User.objects.exclude(fcm_token=None).exclude(fcm_token="")
         self.stdout.write(f"   {registered.count()} of {total} accounts have an fcm_token")
-        for role in (Roles.CUSTOMER, Roles.VENDOR, Roles.LOGISTICS):
+        for role in (Roles.CUSTOMER, Roles.VENDOR, Roles.RIDER):
             in_role = User.objects.filter(role=role)
             have = in_role.exclude(fcm_token=None).exclude(fcm_token="").count()
             line = f"     {role:<10} {have}/{in_role.count()}"

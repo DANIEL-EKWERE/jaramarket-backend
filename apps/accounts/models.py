@@ -12,17 +12,24 @@ class Roles:
     VENDOR_MANAGER = "vendor_manager"; ACCOUNTS = "accounts"; AUDIT = "audit"
     LOGISTICS = "logistics"; VENDOR = "vendor"; CUSTOMER = "customer"
     QA = "qa"; ACCOUNT = "account"; STATE_REPRESENTATIVE = "state_representative"
+    # The person on the bike. Distinct from LOGISTICS, which is the
+    # manager who dispatches them -- see ADMIN_ROLES below.
+    RIDER = "rider"
 
     CHOICES = [
         (ADMIN, "Super Admin"), (SUPER_ADMIN, "Super Admin"), (STATE_ADMIN, "State Admin"),
         (VENDOR_MANAGER, "Vendor Manager"), (ACCOUNTS, "Accounts"), (AUDIT, "Audit"),
         (LOGISTICS, "Logistics"), (VENDOR, "Vendor"), (CUSTOMER, "Customer"),
-        (QA, "Quality Assurance"), (ACCOUNT, "Account"),
+        (QA, "Quality Assurance"), (ACCOUNT, "Account"), (RIDER, "Rider"),
         (STATE_REPRESENTATIVE, "State Representative"),
     ]
     # The only roles a person may choose for themselves when signing up. Every
     # other role is staff, and is only ever granted from the admin dashboard.
     SELF_SIGNUP_ROLES = [CUSTOMER, VENDOR]
+    # RIDER is deliberately absent: a rider is the SUBJECT of dispatch, not
+    # an operator of it. Including them here would hand every rider the admin
+    # dashboard and, through LOGISTICS's own permissions, the ability to see
+    # and modify every order in the system.
     ADMIN_ROLES = [SUPER_ADMIN, ADMIN, STATE_ADMIN, VENDOR_MANAGER, ACCOUNTS, AUDIT, LOGISTICS,
                    STATE_REPRESENTATIVE]
 
@@ -50,7 +57,12 @@ class Roles:
                          "view_ingredients", "view_markets", "manage_markets"],
         ACCOUNTS: ["view_dashboard", "view_transactions", "view_wallets", "manage_withdrawals", "view_reports"],
         AUDIT: ["view_transactions", "view_wallets", "view_reports", "view_orders"],
+        # The logistics MANAGER: runs the dispatch desk.
         LOGISTICS: ["view_orders", "manage_orders", "view_logistics"],
+        # The rider: no dashboard permissions at all. Everything they may do
+        # is reachable only through the rider API, which checks the role
+        # directly rather than consulting a permission slug.
+        RIDER: [],
         # A state rep is a State Admin for their own state -- same abilities,
         # but every dashboard list is filtered to the state(s) they cover
         # (see User.scoped_state_ids / webadmin.scoping).
@@ -182,6 +194,7 @@ class User(AbstractBaseUser, PermissionsMixin):
     def is_accounts(self):       return self.role == Roles.ACCOUNTS
     def is_audit(self):          return self.role == Roles.AUDIT
     def is_logistics(self):      return self.role == Roles.LOGISTICS
+    def is_rider(self):          return self.role == Roles.RIDER
     def is_vendor(self):         return self.role == Roles.VENDOR
     def is_customer(self):       return self.role == Roles.CUSTOMER
 

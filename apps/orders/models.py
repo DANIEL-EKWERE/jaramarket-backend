@@ -149,21 +149,42 @@ class Delivery(TimestampedModel):
     the items came from. The customer's own "received" confirmation is what
     finally closes it (see OrderService.mark_received).
     """
+    # AVAILABLE is the rider pool: approved, consolidated, nobody carrying it
+    # yet. There is no "en route to vendor" leg -- vendors deliver to the hub
+    # before admin approval, so by the time a rider is involved the goods are
+    # already in one place and the only journey left is hub -> customer.
+    AVAILABLE = "available"
     ASSIGNED = "assigned"
     IN_TRANSIT = "in_transit"
     DELIVERED = "delivered"
-    STATUS_CHOICES = [(ASSIGNED, "assigned"), (IN_TRANSIT, "in_transit"),
-                      (DELIVERED, "delivered")]
+    FAILED = "failed"
+    STATUS_CHOICES = [(AVAILABLE, "available"), (ASSIGNED, "assigned"),
+                      (IN_TRANSIT, "in_transit"), (DELIVERED, "delivered"),
+                      (FAILED, "failed")]
 
     order = models.OneToOneField(Order, on_delete=models.CASCADE,
                                  db_column="order_id", related_name="delivery")
     rider = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
                               db_column="rider_id", related_name="deliveries")
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=ASSIGNED)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=AVAILABLE)
     assigned_at = models.DateTimeField(null=True, blank=True)
+    # Collection at the hub and departure are the same moment for us, so
+    # dispatched_at doubles as the pickup timestamp rather than adding a
+    # second field that would always hold the same value.
     dispatched_at = models.DateTimeField(null=True, blank=True)
     delivered_at = models.DateTimeField(null=True, blank=True)
     note = models.TextField(null=True, blank=True)
+
+    # Null when the rider took the job from the pool; set to the manager who
+    # pushed it to them. Tells "nobody wanted it" apart from "we directed it".
+    assigned_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL,
+                                    null=True, blank=True,
+                                    db_column="assigned_by_id",
+                                    related_name="deliveries_assigned")
+    reassignment_count = models.PositiveIntegerField(default=0)
+    failure_reason = models.CharField(max_length=255, null=True, blank=True)
+    # Proof of delivery: a short code read to the rider by the customer.
+    delivery_code = models.CharField(max_length=8, null=True, blank=True)
 
     class Meta:
         db_table = "deliveries"
@@ -171,3 +192,89 @@ class Delivery(TimestampedModel):
     def __str__(self):
         who = self.rider or "unassigned"
         return f"{self.order.reference} → {who} ({self.status})"
+
+
+class RiderProfile(TimestampedModel):
+    """Dispatch state for a logistics user.
+
+    Separate from User because availability changes many times a day and has
+    nothing to do with the account itself -- and because a rider going
+    offline must never look like an account being deactivated.
+    """
+    MOTORCYCLE = "motorcycle"
+    BICYCLE = "bicycle"
+    CAR = "car"
+    VAN = "van"
+    VEHICLE_CHOICES = [(MOTORCYCLE, "motorcycle"), (BICYCLE, "bicycle"),
+                       (CAR, "car"), (VAN, "van")]
+
+    user = models.OneToOneField("accounts.User", on_delete=models.CASCADE,
+                                db_column="user_id", related_name="rider_profile")
+    # Verification is a back-office decision; a rider cannot set it.
+    is_verified = models.BooleanField(default=False)
+    is_online = models.BooleanField(default=False)
+    vehicle_type = models.CharField(max_length=20, choices=VEHICLE_CHOICES,
+                                    default=MOTORCYCLE)
+    last_seen_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "rider_profiles"
+
+    def __str__(self):
+        state = "online" if self.is_online else "offline"
+        return f"{self.user} ({state})"
+
+
+class RiderLocation(TimestampedModel):
+    """The rider's CURRENT position -- one row per rider, overwritten.
+
+    A row per GPS ping would add thousands of rows a day to answer a question
+    ("where is this rider now?") that only ever needs the latest value. The
+    timestamp is kept so the dashboard can say how stale a fix is instead of
+    presenting an old position as live.
+    """
+    rider = models.OneToOneField("accounts.User", on_delete=models.CASCADE,
+                                 db_column="rider_id", related_name="location")
+    latitude = models.DecimalField(max_digits=10, decimal_places=7)
+    longitude = models.DecimalField(max_digits=10, decimal_places=7)
+    accuracy_meters = models.PositiveIntegerField(null=True, blank=True)
+    speed_kph = models.DecimalField(max_digits=6, decimal_places=2,
+                                    null=True, blank=True)
+    delivery = models.ForeignKey(Delivery, on_delete=models.SET_NULL,
+                                 null=True, blank=True,
+                                 db_column="delivery_id",
+                                 related_name="rider_pings")
+    recorded_at = models.DateTimeField()
+
+    class Meta:
+        db_table = "rider_locations"
+
+    def __str__(self):
+        return f"{self.rider} @ {self.latitude},{self.longitude}"
+
+
+class DeliveryEvent(TimestampedModel):
+    """Append-only record of everything that happened to a delivery.
+
+    Deliveries get reassigned, revoked and disputed, and the status field
+    only ever shows the latest state. Without this there is no way to answer
+    "who had it, and when did it change hands?" after the fact.
+    """
+    delivery = models.ForeignKey(Delivery, on_delete=models.CASCADE,
+                                 db_column="delivery_id", related_name="events")
+    event_type = models.CharField(max_length=40)
+    rider = models.ForeignKey("accounts.User", on_delete=models.SET_NULL,
+                              null=True, blank=True, db_column="rider_id",
+                              related_name="delivery_events")
+    performed_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL,
+                                     null=True, blank=True,
+                                     db_column="performed_by_id",
+                                     related_name="delivery_events_performed")
+    reason = models.CharField(max_length=255, null=True, blank=True)
+
+    class Meta:
+        db_table = "delivery_events"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.delivery_id}: {self.event_type}"
