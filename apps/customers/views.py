@@ -27,14 +27,64 @@ def favorite_delete(request, id):
     return success("Removed from favorites")
 
 
+@api_view(["GET", "PUT", "PATCH", "DELETE"])
+def address_detail(request, id):
+    """Read, change or remove ONE address.
+
+    Added because editing a delivery address used to POST a new row every
+    time, so a customer who corrected a typo three times ended up with four
+    addresses and the apps had to guess which one was current.
+
+    Scoped to the caller's own rows: an address carries a home address and a
+    phone number, so an id from another account must 404 rather than 403 --
+    a 403 would confirm the row exists.
+    """
+    address = Address.objects.filter(id=id, user=request.user).first()
+    if not address:
+        return error("Address not found", status=404)
+
+    if request.method == "GET":
+        return success("Address retrieved", AddressSerializer(address).data)
+
+    if request.method == "DELETE":
+        address.delete()
+        return success("Address removed")
+
+    # PUT and PATCH both behave as a partial update: the apps send only the
+    # fields the customer edited, and a strict PUT would wipe the rest.
+    serializer = AddressSerializer(address, data=request.data, partial=True)
+    serializer.is_valid(raise_exception=True)
+    updated = serializer.save()
+
+    # Only one address can be the default.
+    if updated.is_default:
+        (Address.objects.filter(user=request.user)
+         .exclude(id=updated.id)
+         .update(is_default=False))
+
+    return success("Address updated", AddressSerializer(updated).data)
+
+
 @api_view(["GET", "POST"])
 def addresses_collection(request):
     if request.method == "GET":
+        # Ordered, not arbitrary. The apps take the FIRST row as the address
+        # to use, and an unordered queryset handed back whichever row the
+        # database felt like -- in practice the oldest -- so saving a new
+        # address appeared to do nothing at checkout.
+        # Default first, then most recent.
+        rows = (Address.objects.filter(user=request.user)
+                .select_related("country", "state", "lga")
+                .order_by("-is_default", "-id"))
         return success("Addresses retrieved",
-                       AddressSerializer(Address.objects.filter(user=request.user), many=True).data)
+                       AddressSerializer(rows, many=True).data)
     ser = AddressSerializer(data=request.data)
     ser.is_valid(raise_exception=True)
     addr = ser.save(user=request.user)
+    if addr.is_default:
+        (Address.objects.filter(user=request.user)
+         .exclude(id=addr.id)
+         .update(is_default=False))
     return success("Address created", AddressSerializer(addr).data, status=201)
 
 
