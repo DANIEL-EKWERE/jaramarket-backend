@@ -545,3 +545,54 @@ class DispatchDeskTests(TestCase):
                          {"verified": "1"})
         self.assertTrue(
             RiderProfile.objects.get(user=self.rider).is_verified)
+
+
+class DeliveryCodeVisibilityTests(TestCase):
+    """The code is useless unless the customer can actually read it.
+
+    It was once generated and checked but shown nowhere, which left the
+    rider at the door asking for a number that existed only in the database.
+    """
+
+    def setUp(self):
+        from api.services._base import issue_tokens
+        self.svc = RiderDispatchService()
+        self.rider = make_rider("code-vis@example.com")
+        self.delivery = make_delivery("CODE-1")
+        self.svc.issue_code(self.delivery)
+        self.customer = self.delivery.order.user
+        self.token = issue_tokens(self.customer)["access_token"]
+
+    def _order_payload(self):
+        response = self.client.get(
+            f"/jaram/orders/{self.delivery.order_id}",
+            HTTP_AUTHORIZATION=f"Bearer {self.token}")
+        self.assertEqual(response.status_code, 200)
+        return response.json()["data"]
+
+    def test_code_is_hidden_before_the_order_sets_off(self):
+        data = self._order_payload()
+        self.assertIsNone(data["delivery_code"])
+        self.assertIsNone(data["rider_name"])
+
+    def test_customer_sees_the_code_once_in_transit(self):
+        self.svc.accept(self.rider, self.delivery.id)
+        self.svc.confirm_pickup(self.rider, self.delivery.id)
+        self.delivery.refresh_from_db()
+
+        data = self._order_payload()
+        self.assertEqual(data["delivery_code"], self.delivery.delivery_code)
+        self.assertEqual(data["rider_name"], self.rider.name)
+
+    def test_the_shown_code_is_the_one_that_works(self):
+        self.svc.accept(self.rider, self.delivery.id)
+        self.svc.confirm_pickup(self.rider, self.delivery.id)
+        shown = self._order_payload()["delivery_code"]
+
+        self.svc.confirm_delivery(self.rider, self.delivery.id, code=shown)
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.status, Delivery.DELIVERED)
+
+    def test_code_is_four_digits(self):
+        self.delivery.refresh_from_db()
+        self.assertRegex(self.delivery.delivery_code, r"^\d{4}$")

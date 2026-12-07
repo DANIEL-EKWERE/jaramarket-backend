@@ -23,7 +23,7 @@
             <table class="admin-table w-full">
                 <thead><tr>
                     <th>Order</th><th>Rider</th><th>Destination</th>
-                    <th>Stage</th><th>Carrying for</th><th>Last position</th>
+                    <th>Stage</th><th>Code</th><th>Carrying for</th><th>Last position</th>
                     <th class="text-right">Actions</th>
                 </tr></thead>
                 <tbody class="divide-y divide-slate-50">
@@ -38,6 +38,10 @@
                         </td>
                         <td class="text-slate-600 text-xs">{{ row.delivery.order.address.contact_address|default:"-"|truncatechars:46 }}</td>
                         <td><span class="{{ row.delivery.status|order_badge }}">{{ row.delivery.status|status_label }}</span></td>
+                        {% comment %}The handover code. Here so the desk can read it out
+                           when a customer's phone is flat -- otherwise the rider is
+                           stuck at the door with no way to close the job.{% endcomment %}
+                        <td class="font-mono text-sm font-bold tracking-widest text-slate-700">{{ row.delivery.delivery_code|default:"-" }}</td>
                         <td class="text-xs {% if row.carrying_minutes and row.carrying_minutes > 90 %}text-rose-600 font-semibold{% else %}text-slate-500{% endif %}">
                             {% if row.carrying_minutes is not None %}{{ row.carrying_minutes }} min{% else %}-{% endif %}
                         </td>
@@ -60,7 +64,7 @@
                         </td>
                     </tr>
                 {% empty %}
-                    <tr><td colspan="7" class="text-center text-slate-400 py-12">Nothing is out for delivery right now.</td></tr>
+                    <tr><td colspan="8" class="text-center text-slate-400 py-12">Nothing is out for delivery right now.</td></tr>
                 {% endfor %}
                 </tbody>
             </table>

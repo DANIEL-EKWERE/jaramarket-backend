@@ -82,6 +82,8 @@ class OrderSerializer(serializers.ModelSerializer):
     items = OrderItemSerializer(many=True, read_only=True)
     audio = serializers.SerializerMethodField()
     progress = serializers.SerializerMethodField()
+    delivery_code = serializers.SerializerMethodField()
+    rider_name = serializers.SerializerMethodField()
 
     class Meta:
         model = Order
@@ -90,12 +92,36 @@ class OrderSerializer(serializers.ModelSerializer):
             "service_charge", "vat", "total", "remarks", "meal_prep", "audio",
             "status", "address_id", "created_at", "items", "progress",
             "scheduled_dispatch_at", "shopping_type",
+            "delivery_code", "rider_name",
         ]
         # Set from how the lines were priced at creation; never client-editable.
         read_only_fields = ["shopping_type"]
 
     def get_audio(self, obj):
         return _full_image_url(obj.audio)
+
+    def get_delivery_code(self, obj):
+        """The handover code the customer reads out to the rider.
+
+        Shown only once the order is actually on its way: revealing it
+        earlier invites the customer to give it out over the phone before
+        anyone is at the door, which defeats the point of having it.
+
+        This serializer only ever runs over the requesting customer's own
+        orders, so no scoping is needed beyond that.
+        """
+        if obj.status not in ("in_transit", "received"):
+            return None
+        delivery = getattr(obj, "delivery", None)
+        return getattr(delivery, "delivery_code", None) if delivery else None
+
+    def get_rider_name(self, obj):
+        """So the customer knows who to expect at the door."""
+        if obj.status not in ("in_transit", "received"):
+            return None
+        delivery = getattr(obj, "delivery", None)
+        rider = getattr(delivery, "rider", None) if delivery else None
+        return rider.name if rider else None
 
     def get_progress(self, obj):
         """Customer-facing fulfilment stage, resolved server-side so the app
