@@ -22,6 +22,8 @@ urlpatterns = [
     path("rider/me", rv.rider_me),
     path("rider/online", rv.rider_set_online),
     path("rider/location", rv.rider_update_location),
+    path("rider/deliveries/incoming", rv.rider_incoming),
+    path("rider/incoming/<int:order_id>/pass", rv.rider_pass_incoming),
     path("rider/deliveries/pool", rv.rider_pool),
     path("rider/deliveries/active", rv.rider_active),
     path("rider/deliveries/history", rv.rider_history),

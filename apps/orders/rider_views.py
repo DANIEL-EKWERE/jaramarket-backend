@@ -19,6 +19,7 @@ from api.utils import error, success
 from .models import Delivery
 from .rider_serializers import (ActiveDeliverySerializer,
                                 DeliveryHistorySerializer,
+                                IncomingOrderSerializer,
                                 PoolDeliverySerializer,
                                 RiderProfileSerializer)
 
@@ -191,3 +192,35 @@ def rider_history(request):
           .order_by("-delivered_at", "-updated_at")[:50])
     return success("Delivery history retrieved",
                    DeliveryHistorySerializer(qs, many=True).data)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated, IsRider])
+def rider_incoming(request):
+    """Orders on their way to becoming jobs. Read-only.
+
+    Unlike the pool this never refuses: an offline rider, or one already
+    carrying a delivery, can still see what is coming next -- that is the
+    whole point of the screen. Nothing here can be acted on, so there is no
+    eligibility rule to enforce.
+    """
+    orders = _svc.incoming_for(request.user)
+    data = IncomingOrderSerializer(orders, many=True,
+                                   context={"service": _svc}).data
+    return success("Incoming orders retrieved", {"items": data})
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated, IsRider])
+def rider_pass_incoming(request, order_id):
+    """Hide one upcoming order from THIS rider's incoming list.
+
+    Does not affect any other rider, and does not stop the order entering
+    the pool at approval -- a rider passing on the preview must not be able
+    to make a delivery invisible to everyone.
+    """
+    try:
+        _svc.dismiss(request.user, order_id)
+    except ValueError as exc:
+        return error(str(exc), status=404)
+    return success("Order hidden from your incoming list")

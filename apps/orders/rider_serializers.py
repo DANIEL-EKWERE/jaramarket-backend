@@ -10,7 +10,7 @@ phone number of every customer with a live order simply by opening the app.
 """
 from rest_framework import serializers
 
-from .models import Delivery, RiderProfile
+from .models import Delivery, Order, RiderProfile
 
 
 class RiderProfileSerializer(serializers.ModelSerializer):
@@ -125,3 +125,65 @@ class DeliveryHistorySerializer(_BaseDeliverySerializer):
         fields = ["id", "order_id", "reference", "status", "delivery_area",
                   "item_count", "assigned_at", "dispatched_at",
                   "delivered_at", "failure_reason"]
+
+
+class IncomingOrderSerializer(serializers.ModelSerializer):
+    """An order a rider can watch but not yet take.
+
+    Serializes an Order, not a Delivery, because no Delivery exists yet --
+    that row is created at approval, which is the moment this order leaves
+    this list for the pool.
+
+    Same privacy rule as the pool: area only. These orders are earlier in
+    their life than pool jobs, so if anything the case for withholding the
+    street address is stronger, not weaker.
+    """
+    order_id = serializers.IntegerField(source="id", read_only=True)
+    delivery_area = serializers.SerializerMethodField()
+    item_count = serializers.SerializerMethodField()
+    total = serializers.SerializerMethodField()
+    placed_at = serializers.DateTimeField(source="order_date", read_only=True)
+    ready_estimate_at = serializers.SerializerMethodField()
+    stage = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Order
+        fields = ["order_id", "reference", "stage", "delivery_area",
+                  "item_count", "total", "placed_at", "ready_estimate_at"]
+
+    def get_delivery_area(self, obj):
+        address = getattr(obj, "address", None)
+        if not address:
+            return None
+        parts = [p.name for p in (address.lga, address.state) if p]
+        return ", ".join(parts) or None
+
+    def get_item_count(self, obj):
+        return sum(1 for i in obj.items.all() if i.status != "cancelled")
+
+    def get_total(self, obj):
+        return str(obj.total)
+
+    def get_ready_estimate_at(self, obj):
+        """Null until a vendor has actually accepted something.
+
+        The app shows the placed time instead when this is null, rather
+        than inventing a countdown off an estimate nobody has committed to.
+        """
+        service = self.context.get("service")
+        if service is None:
+            from api.services.rider import RiderDispatchService
+            service = RiderDispatchService()
+        return service.ready_estimate(obj)
+
+    def get_stage(self, obj):
+        """Plain words for the rider, not the internal status.
+
+        "delivered" in particular means "vendors delivered to our hub",
+        which to a rider reads as the exact opposite of what it is.
+        """
+        return {
+            "pending": "Just placed",
+            "processing": "Vendors shopping",
+            "delivered": "At hub, awaiting approval",
+        }.get(obj.status, obj.status)

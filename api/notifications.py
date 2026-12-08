@@ -358,6 +358,43 @@ def new_order_notification(vendor_user, order):
     return result
 
 
+def rider_job_available_notification(order):
+    """Tell eligible riders an approved order is now claimable.
+
+    Deliberately the ONLY push riders get for an order. They can watch it
+    come down the pipeline in the app's incoming list, but a push at every
+    stage would mean several alerts per order per rider, and on a busy day
+    that trains them to ignore the one alert that actually means "there is
+    work for you right now".
+
+    Database channel only, plus FCM -- no email or SMS. A rider is by
+    definition holding the app.
+    """
+    from apps.orders.models import RiderProfile
+
+    area = "your area"
+    address = getattr(order, "address", None)
+    if address is not None:
+        parts = [p.name for p in (getattr(address, "lga", None),
+                                  getattr(address, "state", None)) if p]
+        if parts:
+            area = ", ".join(parts)
+
+    riders = (RiderProfile.objects
+              .filter(is_verified=True, is_online=True,
+                      user__is_active=True)
+              .select_related("user"))
+    msg = f"A delivery to {area} is ready for pickup."
+    sent = 0
+    for profile in riders:
+        notify(profile.user, "RiderJobAvailableNotification", {
+            "type": "new_order", "title": "New delivery available",
+            "message": msg, "order_id": str(order.id),
+        }, channels=("database", "fcm"))
+        sent += 1
+    return sent
+
+
 def order_item_offer_notification(vendor_user, order_item, market):
     msg = f"A new order item is available for pickup at {market.name}. First to accept gets it."
     result = notify(vendor_user, "MarketOfferNotification", {

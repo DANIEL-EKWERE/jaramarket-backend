@@ -1,8 +1,11 @@
 {% extends "webadmin/base.html" %}
 {% block page_title %}Live Riders{% endblock %}
 {% block extra_head %}
-{# Leaflet + OpenStreetMap, matching the maps choice in the customer app --
-   no Google Maps key to buy or rotate. #}
+{% comment %}
+Leaflet, matching the maps choice in the customer app -- no Google Maps key
+to buy or rotate. The tile source comes from MAP_TILE_* in settings so a
+provider that starts refusing us can be swapped without a deploy.
+{% endcomment %}
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
 <style>
     #rider-map { height: calc(100vh - 230px); min-height: 440px; border-radius: 14px; }
@@ -61,12 +64,74 @@
     // live is worse than no position at all.
     const STALE_SECONDS = 600;
 
+    // Every value is emitted as a QUOTED string and defaulted in JS, never
+    // interpolated bare. Django renders a missing context variable as an
+    // empty string, so a bare `maxZoom: {{ tile_max_zoom }}` becomes
+    // `maxZoom: ,` -- a SyntaxError that kills this whole script, taking
+    // the rider pins and the polling down with the tiles. That happens on
+    // any deploy where this template lands without the matching view, so
+    // the page defaults for itself rather than trusting the context.
+    // Esri primary, OpenStreetMap fallback -- see MAP_TILE_* in settings
+    // for why round this way. These literals must match those defaults:
+    // they are what runs when this template is deployed without the view.
+    const TILE = {
+        url: "{{ tile_url|escapejs }}" ||
+            'https://server.arcgisonline.com/ArcGIS/rest/services/' +
+            'World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+        attribution: "{{ tile_attribution|escapejs }}" ||
+            'Tiles &copy; Esri',
+        maxZoom: parseInt("{{ tile_max_zoom|escapejs }}", 10) || 19,
+    };
+    const FALLBACK = {
+        url: "{{ tile_fallback_url|escapejs }}" ||
+            'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+        attribution: "{{ tile_fallback_attribution|escapejs }}" ||
+            '&copy; OpenStreetMap contributors',
+    };
+
     const map = L.map('rider-map', { zoomControl: true })
         .setView([9.0820, 8.6753], 6);   // Nigeria, until we have a rider
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        maxZoom: 19,
-        attribution: '&copy; OpenStreetMap contributors',
+
+    let tiles = L.tileLayer(TILE.url, {
+        maxZoom: TILE.maxZoom,
+        attribution: TILE.attribution,
     }).addTo(map);
+
+    let swapped = false;
+    function useFallback(why) {
+        if (swapped || !FALLBACK.url) return;
+        swapped = true;
+        map.removeLayer(tiles);
+        tiles = L.tileLayer(FALLBACK.url, {
+            maxZoom: TILE.maxZoom,
+            attribution: FALLBACK.attribution,
+        }).addTo(map);
+        console.warn('Switched to fallback map tiles: ' + why);
+    }
+
+    // OpenStreetMap answers a client it has blocked with HTTP 403 and a
+    // grey "Access blocked" PNG. The browser renders that image happily,
+    // so Leaflet never reports a tile error -- the map just quietly fills
+    // with warning squares, which is the worst possible failure for a
+    // dispatch screen. Read the status code directly instead; the tile
+    // servers send access-control-allow-origin, so this is allowed.
+    function probeUrl(tpl) {
+        return tpl.replace('{z}', '6').replace('{x}', '32')
+                  .replace('{y}', '31').replace('{r}', '')
+                  .replace('{s}', 'a');
+    }
+    fetch(probeUrl(TILE.url), { cache: 'no-store' })
+        .then(function (r) {
+            if (!r.ok) useFallback('HTTP ' + r.status + ' from the tile server');
+        })
+        .catch(function () { useFallback('tile server unreachable'); });
+
+    // Still worth listening: a genuine network failure does raise this.
+    let tileErrors = 0;
+    tiles.on('tileerror', function () {
+        tileErrors += 1;
+        if (tileErrors >= 5) useFallback('repeated tile errors');
+    });
 
     const markers = new Map();
     let fitted = false;

@@ -596,3 +596,147 @@ class DeliveryCodeVisibilityTests(TestCase):
     def test_code_is_four_digits(self):
         self.delivery.refresh_from_db()
         self.assertRegex(self.delivery.delivery_code, r"^\d{4}$")
+
+
+def make_upcoming(reference, status="pending", *, deadlines=()):
+    """An order in the pipeline, with NO delivery row -- i.e. not claimable.
+
+    `deadlines` are per-item vendor delivery deadlines; the readiness
+    estimate is driven by the latest of them.
+    """
+    from apps.orders.models import Order, OrderItem
+    state = State.objects.create(name=f"S-{reference}")
+    lga = None
+    customer = User.objects.create(email=f"u-{reference}@example.com",
+                                   firstname="C", lastname="X",
+                                   role=Roles.CUSTOMER, is_active=True)
+    address = Address.objects.create(user=customer, state=state, lga=lga,
+                                     contact_address="12 Secret Street",
+                                     phone_number="08011112222")
+    order = Order.objects.create(user=customer, address=address,
+                                 reference=reference, status=status,
+                                 total=5000, order_date=timezone.now(),
+                                 delivery_type="standard")
+    for deadline in (deadlines or [None]):
+        OrderItem.objects.create(order=order, quantity=1, price=100,
+                                 status="processing" if deadline else "pending",
+                                 delivery_deadline=deadline)
+    return order
+
+
+class RiderIncomingTests(TestCase):
+    """Riders watch orders coming down the pipeline before they can take
+    them, so they can already be moving toward the area."""
+
+    def setUp(self):
+        self.svc = RiderDispatchService()
+        self.rider = make_rider("incoming@example.com")
+
+    def test_upcoming_orders_are_visible(self):
+        make_upcoming("INC-1", "pending")
+        make_upcoming("INC-2", "processing")
+        make_upcoming("INC-3", "delivered")
+        refs = {o.reference for o in self.svc.incoming_for(self.rider)}
+        self.assertEqual(refs, {"INC-1", "INC-2", "INC-3"})
+
+    def test_approved_order_leaves_the_incoming_list(self):
+        """Once it is claimable it belongs in the pool, not here -- showing
+        it in both would have riders watching a job they could take."""
+        make_delivery("INC-APPROVED")
+        refs = {o.reference for o in self.svc.incoming_for(self.rider)}
+        self.assertNotIn("INC-APPROVED", refs)
+
+    def test_cancelled_order_disappears_by_itself(self):
+        order = make_upcoming("INC-CANCEL", "pending")
+        order.status = "cancelled"
+        order.save(update_fields=["status"])
+        refs = {o.reference for o in self.svc.incoming_for(self.rider)}
+        self.assertNotIn("INC-CANCEL", refs)
+
+    def test_offline_rider_still_sees_whats_coming(self):
+        """Deliberately unlike the pool: this list is information, not work,
+        and a rider deciding whether to come online needs to see it."""
+        offline = make_rider("offline-inc@example.com", online=False)
+        make_upcoming("INC-OFF", "processing")
+        refs = {o.reference for o in self.svc.incoming_for(offline)}
+        self.assertIn("INC-OFF", refs)
+
+
+class RiderReadyEstimateTests(TestCase):
+    def setUp(self):
+        self.svc = RiderDispatchService()
+
+    def test_no_estimate_before_any_vendor_accepts(self):
+        order = make_upcoming("ETA-NONE", "pending")
+        self.assertIsNone(self.svc.ready_estimate(order))
+
+    def test_estimate_uses_the_last_deadline_plus_the_buffer(self):
+        """The order is ready when the SLOWEST vendor arrives, not the
+        fastest, and the buffer absorbs the overrun."""
+        now = timezone.now()
+        early = now + timezone.timedelta(minutes=10)
+        late = now + timezone.timedelta(minutes=45)
+        order = make_upcoming("ETA-MAX", "processing", deadlines=[early, late])
+        estimate = self.svc.ready_estimate(order)
+        self.assertEqual(estimate, late + timezone.timedelta(minutes=20))
+
+    def test_buffer_is_added_not_substituted(self):
+        now = timezone.now()
+        deadline = now + timezone.timedelta(minutes=30)
+        order = make_upcoming("ETA-BUF", "processing", deadlines=[deadline])
+        self.assertGreater(self.svc.ready_estimate(order), deadline)
+
+
+class RiderPassTests(TestCase):
+    def setUp(self):
+        self.svc = RiderDispatchService()
+        self.rider = make_rider("passer@example.com")
+        self.other = make_rider("other@example.com")
+
+    def test_passing_hides_it_from_that_rider_only(self):
+        order = make_upcoming("PASS-1", "processing")
+        self.svc.dismiss(self.rider, order.id)
+        mine = {o.reference for o in self.svc.incoming_for(self.rider)}
+        theirs = {o.reference for o in self.svc.incoming_for(self.other)}
+        self.assertNotIn("PASS-1", mine)
+        self.assertIn("PASS-1", theirs,
+                      "one rider passing must not hide the order from all")
+
+    def test_passing_twice_is_a_no_op(self):
+        order = make_upcoming("PASS-2", "pending")
+        self.svc.dismiss(self.rider, order.id)
+        self.svc.dismiss(self.rider, order.id)   # must not raise
+        self.assertEqual(
+            order.rider_dismissals.filter(rider=self.rider).count(), 1)
+
+    def test_passing_does_not_keep_it_out_of_the_pool(self):
+        """The crucial one: passing is a preview preference. If it also
+        suppressed the real job, a single tap could strand a delivery."""
+        order = make_upcoming("PASS-3", "delivered")
+        self.svc.dismiss(self.rider, order.id)
+        order.status = "completed"
+        order.save(update_fields=["status"])
+        Delivery.objects.create(order=order, status=Delivery.AVAILABLE)
+        pool = {d.order.reference for d in self.svc.available_deliveries()}
+        self.assertIn("PASS-3", pool)
+
+    def test_cannot_pass_an_order_that_is_no_longer_upcoming(self):
+        delivery = make_delivery("PASS-4")
+        with self.assertRaises(ValueError):
+            self.svc.dismiss(self.rider, delivery.order_id)
+
+
+class IncomingPrivacyTests(TestCase):
+    """Same rule as the pool: area only until a rider is carrying it."""
+
+    def test_no_street_address_or_phone_before_accepting(self):
+        from apps.orders.rider_serializers import IncomingOrderSerializer
+        make_upcoming("PRIV-1", "processing")
+        svc = RiderDispatchService()
+        rider = make_rider("priv@example.com")
+        data = IncomingOrderSerializer(
+            svc.incoming_for(rider), many=True,
+            context={"service": svc}).data
+        blob = str(data)
+        self.assertNotIn("12 Secret Street", blob)
+        self.assertNotIn("08011112222", blob)

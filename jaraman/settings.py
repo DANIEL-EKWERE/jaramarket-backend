@@ -140,10 +140,16 @@ AWS_DEFAULT_REGION    = config("AWS_DEFAULT_REGION", default="us-east-1")
 _s3_bucket = AWS_STORAGE_BUCKET_NAME
 _s3_region = AWS_DEFAULT_REGION
 # Full base URL for S3-hosted assets (used by serializers to build image URLs)
-MEDIA_BASE_URL = config(
-    "MEDIA_BASE_URL",
-    default=f"https://{_s3_bucket}.s3.{_s3_region}.amazonaws.com" if _s3_bucket else "",
-)
+#
+# `or` rather than decouple's `default=`: decouple counts an env var that is
+# present but EMPTY as set, and returns "". An empty base URL is never a
+# meaningful configuration -- it makes every serializer emit a bare key like
+# "advertisements/abc.jpg", which the mobile apps treat as a bundled asset
+# and silently fail to render. So an empty value falls through to the bucket
+# the files are actually in, exactly as an unset one does.
+_s3_default = (f"https://{_s3_bucket}.s3.{_s3_region}.amazonaws.com"
+               if _s3_bucket else "")
+MEDIA_BASE_URL = config("MEDIA_BASE_URL", default="").strip() or _s3_default
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # ── DRF ──
@@ -329,3 +335,46 @@ if CHANNEL_REDIS_URL:
     }}
 else:
     CHANNEL_LAYERS = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}
+
+# -- Map tiles (Live Riders) -------------------------------------------
+# Esri is PRIMARY and OpenStreetMap is the fallback, not the other way
+# round. OSM's tile servers are volunteer-run and their usage policy is
+# explicit that they are not for commercial products; they blocked this
+# dashboard twice, and the second time only on desktop -- a wide viewport
+# asks for 30+ tiles at once where a phone asks for a handful, so the
+# rate limit hit the big screen and left mobile looking fine.
+#
+# That partial case is also why detection alone could not save us: a
+# single startup probe gets a 200 while the bulk load gets 403s, and a
+# browser renders OSM's 403 "Access blocked" PNG as a perfectly good
+# image, so nothing in the page ever sees a failure. The fix is to stop
+# depending on infrastructure that is entitled to refuse us.
+#
+# Esri's is a commercial CDN built to serve tiles at volume, keyless, and
+# returns real imagery for Nigeria at every zoom this map uses (verified
+# against Lagos, Abuja and Uyo). Note the {z}/{y}/{x} order, which is
+# Esri's, not the usual {z}/{x}/{y}.
+#
+# Production runs without a .env, so these defaults ARE the live config.
+MAP_TILE_URL = config(
+    "MAP_TILE_URL",
+    default="https://server.arcgisonline.com/ArcGIS/rest/services/"
+            "World_Street_Map/MapServer/tile/{z}/{y}/{x}")
+MAP_TILE_ATTRIBUTION = config(
+    "MAP_TILE_ATTRIBUTION",
+    default='Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ, TomTom, '
+            'Intermap, iPC, USGS, FAO, NPS, NRCAN, GeoBase, IGN, '
+            'Kadaster NL, Ordnance Survey, Esri Japan, METI')
+
+# OpenStreetMap as the safety net: a different operator entirely, so an
+# Esri outage cannot take both down. Light fallback use sits within what
+# the OSM policy tolerates in a way that serving every tile did not.
+MAP_TILE_FALLBACK_URL = config(
+    "MAP_TILE_FALLBACK_URL",
+    default="https://tile.openstreetmap.org/{z}/{x}/{y}.png")
+MAP_TILE_FALLBACK_ATTRIBUTION = config(
+    "MAP_TILE_FALLBACK_ATTRIBUTION",
+    default='&copy; <a href="https://www.openstreetmap.org/copyright">'
+            'OpenStreetMap</a> contributors')
+
+MAP_TILE_MAX_ZOOM = config("MAP_TILE_MAX_ZOOM", default=19, cast=int)

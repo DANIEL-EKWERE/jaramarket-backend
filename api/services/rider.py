@@ -18,7 +18,8 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.accounts.models import Roles, User
-from apps.orders.models import (Delivery, DeliveryEvent, Order, RiderLocation,
+from apps.orders.models import (Delivery, DeliveryEvent, Order,
+                                RiderLocation, RiderOrderDismissal,
                                 RiderProfile)
 
 from ._base import _setting
@@ -133,6 +134,81 @@ class RiderDispatchService:
                 .select_related("order", "order__address",
                                 "order__address__state", "order__address__lga")
                 .order_by("created_at"))
+
+    # ── Heads-up: orders on their way to becoming jobs ──────────────────
+
+    # Statuses an order passes through before admin approval puts it in the
+    # pool. "delivered" means the vendors have dropped everything at the hub
+    # and it is waiting on approval -- the closest to claimable without
+    # being claimable.
+    UPCOMING_STATUSES = ("pending", "processing", "delivered")
+
+    # Padding on the vendor's own deadline before a rider is told the goods
+    # will be ready. Vendors run late; promising a rider the earlier time
+    # just has them standing at the hub.
+    DEFAULT_ETA_BUFFER_MINUTES = 20
+
+    @staticmethod
+    def _eta_buffer_minutes():
+        try:
+            return int(_setting("rider_eta_buffer_minutes",
+                                RiderDispatchService.DEFAULT_ETA_BUFFER_MINUTES)
+                       or RiderDispatchService.DEFAULT_ETA_BUFFER_MINUTES)
+        except (TypeError, ValueError):
+            return RiderDispatchService.DEFAULT_ETA_BUFFER_MINUTES
+
+    def incoming_for(self, user):
+        """Orders a rider can watch coming, but not yet take.
+
+        The point is lead time: a rider who can see an order being shopped
+        for in Ewet Housing can start moving that way instead of learning
+        about it only once it is approved.
+
+        Nothing here is actionable, so it deliberately does NOT go through
+        is_eligible() the way pool_for() does -- a rider who is offline or
+        already carrying something should still be able to see what is
+        coming next. The pool stays the only place a job can be taken.
+        """
+        dismissed = (RiderOrderDismissal.objects
+                     .filter(rider=user).values_list("order_id", flat=True))
+        return (Order.objects
+                .filter(status__in=self.UPCOMING_STATUSES)
+                .exclude(id__in=list(dismissed))
+                # An order that already has a delivery row is in the pool or
+                # beyond it; it belongs on the jobs list, not this one.
+                .filter(delivery__isnull=True)
+                .select_related("address", "address__state", "address__lga")
+                .prefetch_related("items")
+                .order_by("order_date"))
+
+    def ready_estimate(self, order):
+        """When the last vendor should have everything at the hub, padded.
+
+        None while no vendor has accepted anything yet: before that there is
+        no deadline to base a number on, and a made-up one is worse than
+        showing the rider the time the order was placed and letting them
+        judge. The LAST deadline is the one that matters -- the order is only
+        ready when every item has arrived.
+        """
+        deadlines = [item.delivery_deadline for item in order.items.all()
+                     if item.delivery_deadline]
+        if not deadlines:
+            return None
+        return max(deadlines) + timedelta(minutes=self._eta_buffer_minutes())
+
+    def dismiss(self, user, order_id):
+        """Hide one upcoming order from this rider's list.
+
+        Idempotent: tapping Pass twice is not an error. Restricted to
+        upcoming orders so a rider cannot use it to hide a job they are
+        actually carrying.
+        """
+        order = Order.objects.filter(
+            id=order_id, status__in=self.UPCOMING_STATUSES).first()
+        if not order:
+            raise ValueError("That order is no longer upcoming.")
+        RiderOrderDismissal.objects.get_or_create(rider=user, order=order)
+        return order
 
     def pool_for(self, user):
         """The pool as this rider should see it, nearest first.

@@ -844,6 +844,18 @@ class OrderService:
             service = RiderDispatchService()
             service.issue_code(delivery)
             service._record(delivery, "entered_pool", performed_by=qa_user)
+            # The one push riders get per order. They can already see it
+            # coming in the app's incoming list; this is the moment it
+            # becomes something they can actually take.
+            try:
+                from ..notifications import rider_job_available_notification
+                rider_job_available_notification(order)
+            except Exception:
+                # A failed push must never roll back an approval that has
+                # already paid vendors.
+                import logging
+                logging.getLogger(__name__).exception(
+                    "Could not notify riders about order %s", order.id)
 
         from ..notifications import wallet_notification
         from apps.accounts.models import User as _User

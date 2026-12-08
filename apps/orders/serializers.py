@@ -84,6 +84,7 @@ class OrderSerializer(serializers.ModelSerializer):
     progress = serializers.SerializerMethodField()
     delivery_code = serializers.SerializerMethodField()
     rider_name = serializers.SerializerMethodField()
+    rider_phone = serializers.SerializerMethodField()
 
     class Meta:
         model = Order
@@ -92,7 +93,7 @@ class OrderSerializer(serializers.ModelSerializer):
             "service_charge", "vat", "total", "remarks", "meal_prep", "audio",
             "status", "address_id", "created_at", "items", "progress",
             "scheduled_dispatch_at", "shopping_type",
-            "delivery_code", "rider_name",
+            "delivery_code", "rider_name", "rider_phone",
         ]
         # Set from how the lines were priced at creation; never client-editable.
         read_only_fields = ["shopping_type"]
@@ -115,13 +116,29 @@ class OrderSerializer(serializers.ModelSerializer):
         delivery = getattr(obj, "delivery", None)
         return getattr(delivery, "delivery_code", None) if delivery else None
 
-    def get_rider_name(self, obj):
-        """So the customer knows who to expect at the door."""
+    def _rider(self, obj):
+        """The rider carrying this order, once it is actually on the road.
+
+        Gated on status for the same reason as the handover code: the
+        customer has no use for a rider's details before the order leaves
+        the hub, and the rider has every right not to be contactable by a
+        customer whose order they are not yet carrying.
+        """
         if obj.status not in ("in_transit", "received"):
             return None
         delivery = getattr(obj, "delivery", None)
-        rider = getattr(delivery, "rider", None) if delivery else None
+        return getattr(delivery, "rider", None) if delivery else None
+
+    def get_rider_name(self, obj):
+        """So the customer knows who to expect at the door."""
+        rider = self._rider(obj)
         return rider.name if rider else None
+
+    def get_rider_phone(self, obj):
+        """So the customer can call when the rider cannot find the gate --
+        the single most common reason a delivery stalls at the last 100m."""
+        rider = self._rider(obj)
+        return getattr(rider, "phone_number", None) if rider else None
 
     def get_progress(self, obj):
         """Customer-facing fulfilment stage, resolved server-side so the app

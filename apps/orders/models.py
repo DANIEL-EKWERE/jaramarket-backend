@@ -278,3 +278,33 @@ class DeliveryEvent(TimestampedModel):
 
     def __str__(self):
         return f"{self.delivery_id}: {self.event_type}"
+
+
+class RiderOrderDismissal(TimestampedModel):
+    """A rider has chosen to hide one upcoming order from their own list.
+
+    Scoped to a single rider on purpose: passing is a personal "not for me",
+    not a decision about the order. Another rider must still see it, and the
+    order must still enter the pool normally when it is approved -- otherwise
+    one rider tapping Pass could quietly strand a delivery nobody notices.
+
+    Rows are only ever read while the order is still upcoming, so there is
+    nothing to clean up: once the order is delivered the row stops matching
+    anything.
+    """
+    rider = models.ForeignKey("accounts.User", on_delete=models.CASCADE,
+                              db_column="rider_id",
+                              related_name="dismissed_orders")
+    order = models.ForeignKey(Order, on_delete=models.CASCADE,
+                              db_column="order_id",
+                              related_name="rider_dismissals")
+
+    class Meta:
+        db_table = "rider_order_dismissals"
+        # One row per rider per order; passing twice is not an error, it is
+        # a no-op, so the service upserts rather than letting this raise.
+        unique_together = [("rider", "order")]
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.rider_id} passed {self.order_id}"

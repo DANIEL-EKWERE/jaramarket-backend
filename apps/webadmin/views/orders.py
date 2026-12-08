@@ -3,6 +3,7 @@
 PHP admin has a full Orders controller (index/show/updateStatus/destroy)
 that was missed in the initial port. Reuses OrderService.cancel_order() /
 mark_completed() for the actions so business rules aren't duplicated."""
+from django.conf import settings
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db.models import Q
@@ -316,7 +317,15 @@ def logistics_active_view(request):
 
 @perm_required("view_logistics")
 def logistics_map_view(request):
-    return render(request, "webadmin/orders/logistics_map.html")
+    # Tile sources come from settings so a blocked provider can be swapped
+    # without a code change. See MAP_TILE_* in jaraman/settings.py.
+    return render(request, "webadmin/orders/logistics_map.html", {
+        "tile_url": settings.MAP_TILE_URL,
+        "tile_attribution": settings.MAP_TILE_ATTRIBUTION,
+        "tile_fallback_url": settings.MAP_TILE_FALLBACK_URL,
+        "tile_fallback_attribution": settings.MAP_TILE_FALLBACK_ATTRIBUTION,
+        "tile_max_zoom": settings.MAP_TILE_MAX_ZOOM,
+    })
 
 
 @perm_required("view_logistics")
