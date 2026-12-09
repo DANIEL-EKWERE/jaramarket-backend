@@ -431,6 +431,8 @@ def order_placed_notification(user, order):
     from django.utils import timezone
     from .email_templates import order_placed_email
 
+    from .services.dispatch import BEFORE_OPEN, deferral_reason
+
     items_count = order.items.count()
     resumes_at = order.scheduled_dispatch_at
     if resumes_at:
@@ -440,15 +442,27 @@ def order_placed_notification(user, order):
             "tomorrow" if (local.date() - today).days == 1
             else local.strftime("on %A"))
         resume_text = f"{when} at {local.strftime('%-I:%M %p').lower()}"
+
+        # Which side of the window the order came from, judged from when it
+        # was actually placed. An order at 06:44 is waiting for opening, not
+        # sitting out an overnight closure, and telling that customer we have
+        # "closed for the day" is both wrong and alarming -- it sounds like a
+        # 24-hour wait when the real one is about an hour.
+        placed = timezone.localtime(getattr(order, "created_at", None)
+                                    or timezone.now())
+        early = deferral_reason(placed) == BEFORE_OPEN
+        lead = ("We're not open yet." if early else "We've closed for the day.")
+
         # Lead with the closure, not the order reference: the one thing the
-        # customer needs from this message is that nothing happens tonight.
-        msg = (f"We've closed for the day. Your order #{order.reference} "
+        # customer needs from this message is when anything will happen.
+        msg = (f"{lead} Your order #{order.reference} "
                f"will be shopped {resume_text} and delivered {when}.")
         title = f"Order Placed — arriving {when}"
     else:
         msg = f"Your order #{order.reference} has been placed successfully."
         title = "Order Placed"
         resume_text = None
+        lead = None
 
     notify(user, "OrderPlacedNotification", {
         "type": "order_placed", "title": title,
@@ -457,9 +471,10 @@ def order_placed_notification(user, order):
     }, channels=("database", "fcm"))
     html = order_placed_email(user.firstname or user.email, order.reference,
                               float(order.total), items_count,
-                              resume_text=resume_text)
-    subject = (f"Order #{order.reference} received — we've closed for the day"
-               if resume_text else f"Order #{order.reference} Placed Successfully")
+                              resume_text=resume_text, closure_lead=lead)
+    subject = (f"Order #{order.reference} received — {lead.rstrip('.').lower()}"
+               if resume_text
+               else f"Order #{order.reference} Placed Successfully")
     send_email(user.email, subject, msg, html=html)
 
 

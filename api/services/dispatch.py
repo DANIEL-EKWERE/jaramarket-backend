@@ -31,11 +31,34 @@ def _dispatch_resume_time():
     return datetime.strptime(_setting("order_dispatch_resume_time", "08:00") or "08:00", "%H:%M").time()
 
 
+# Why an order missed the dispatch window. The two cases need opposite
+# wording: "we've closed for the day" at 6:44am describes an overnight wait
+# when the real wait is about an hour, and reads as though the customer did
+# something wrong by ordering early.
+BEFORE_OPEN = "before_open"
+AFTER_CLOSE = "after_close"
+
+
+def deferral_reason(now=None):
+    """None when `now` is inside the dispatch window, otherwise which side
+    of it we fell on.
+
+    Separate from next_dispatch_time() because the *time* a deferred order
+    resumes does not say which side it came from: 06:44 and 23:30 can both
+    resume at 08:00, one of them today and one tomorrow.
+    """
+    now = now or timezone.localtime(timezone.now())
+    cutoff, resume = _dispatch_cutoff_time(), _dispatch_resume_time()
+    if resume <= now.time() < cutoff:
+        return None
+    return BEFORE_OPEN if now.time() < resume else AFTER_CLOSE
+
+
 def next_dispatch_time(now=None):
     """None if `now` falls inside the dispatch window (dispatch immediately);
     otherwise the next datetime dispatch resumes at (defer until then) --
     orders placed at/after the cutoff (18:00 by default) wait until the
-    resume time (07:30) the same or next day."""
+    resume time (08:00 by default) the same or next day."""
     now = now or timezone.localtime(timezone.now())
     cutoff, resume = _dispatch_cutoff_time(), _dispatch_resume_time()
     if resume <= now.time() < cutoff:

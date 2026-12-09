@@ -199,8 +199,14 @@ def delivery_fee(request):
     if not state_id and not lga_id and request.user.is_authenticated:
         addresses = Address.objects.filter(user=request.user)
         address_id = request.query_params.get("address_id")
+        # Same ordering as the address list endpoint (-is_default, -id).
+        # They must agree: the app prices whatever that list hands back as
+        # "first", so ordering the two differently means the cart quotes a
+        # fee for one address while checkout delivers to another. With a
+        # default set both pick it; without one, "id" and "-id" pick
+        # opposite ends of the list.
         address = (addresses.filter(id=address_id).first() if address_id
-                   else addresses.order_by("-is_default", "id").first())
+                   else addresses.order_by("-is_default", "-id").first())
         if address:
             state_id, lga_id = address.state_id, address.lga_id
 

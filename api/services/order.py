@@ -275,11 +275,38 @@ class OrderService:
         # We can only take money for an order we can actually deliver. The
         # demand is logged by the caller, not here: this raise aborts the
         # surrounding transaction, which would take the log row with it.
-        from apps.geo.services import (LocationNotServiced, is_serviced,
+        from apps.geo.services import (LocationNotServiced, catalogue_access,
+                                       enforcement_enabled,
                                        unavailable_message)
-        if not is_serviced(address.state_id, address.lga_id):
+
+        # Judged on the DELIVERY address, with the same function that decides
+        # whether the catalogue is visible. Browsing is gated on where the
+        # customer is SHOPPING from; an order is gated on where it is going.
+        # Those are different places the moment someone changes the delivery
+        # address at checkout, which is exactly how an order reached a city
+        # we do not operate in: the storefront said yes about one location
+        # while the order was for another.
+        #
+        # Using catalogue_access here rather than the bare is_serviced()
+        # allowlist also keeps the two answers identical, so "I could see
+        # the items" and "I could order them" can never disagree again.
+        if enforcement_enabled() and not address.lga_id:
+            # A state-wide service area covers every LGA in that state, so an
+            # address with no LGA slips through it regardless of where it
+            # actually is. We cannot price or route that, let alone promise
+            # delivery.
             raise LocationNotServiced(
-                unavailable_message(
+                "Please pick the local government area for this address so "
+                "we can confirm we deliver there.",
+                state_id=address.state_id, lga_id=None,
+                city=address.contact_address)
+
+        access = catalogue_access(
+            state_id=address.state_id, lga_id=address.lga_id,
+            latitude=address.latitude, longitude=address.longitude)
+        if not access["visible"]:
+            raise LocationNotServiced(
+                access.get("message") or unavailable_message(
                     address.state.name if address.state_id else None,
                     address.lga.name if address.lga_id else None),
                 state_id=address.state_id, lga_id=address.lga_id,
@@ -344,7 +371,9 @@ class OrderService:
 
         # Route each item to the closest market that can fulfil it, and offer
         # it to the eligible vendors stationed there -- unless the order landed
-        # outside the dispatch window (09:00-18:00), in which case it waits.
+        # outside the dispatch window (08:00-18:00 by default), in which
+        # case it waits. The real values are the order_dispatch_resume_time
+        # and order_dispatch_cutoff_time settings, not these numbers.
         if dispatch_at is None:
             MarketDispatchService().resolve(list(order.items.filter(ingredient__isnull=False)), address)
         return order

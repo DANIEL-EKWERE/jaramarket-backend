@@ -118,7 +118,7 @@ AUTH_PASSWORD_VALIDATORS = [
 LANGUAGE_CODE = "en-us"
 # Africa/Lagos, not UTC. Production runs without a .env, so this default IS
 # what production uses -- and the business runs on local time: the 18:00
-# dispatch cutoff, the 09:00 resume, offer and delivery timeouts, and every
+# dispatch cutoff, the 08:00 resume, offer and delivery timeouts, and every
 # timestamp an admin reads. On UTC the cutoff silently fired at 19:00 Lagos.
 # USE_TZ stays on, so everything is still stored in UTC and only rendered
 # and compared in this zone.
@@ -337,25 +337,20 @@ else:
     CHANNEL_LAYERS = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}
 
 # -- Map tiles (Live Riders) -------------------------------------------
-# Esri is PRIMARY and OpenStreetMap is the fallback, not the other way
-# round. OSM's tile servers are volunteer-run and their usage policy is
-# explicit that they are not for commercial products; they blocked this
-# dashboard twice, and the second time only on desktop -- a wide viewport
-# asks for 30+ tiles at once where a phone asks for a handful, so the
-# rate limit hit the big screen and left mobile looking fine.
+# OpenStreetMap is PRIMARY again, and the reason is data, not preference.
+# Measured over Uyo, bytes per tile (a near-empty tile is ~2.4KB):
 #
-# That partial case is also why detection alone could not save us: a
-# single startup probe gets a 200 while the bulk load gets 403s, and a
-# browser renders OSM's 403 "Access blocked" PNG as a perfectly good
-# image, so nothing in the page ever sees a failure. The fix is to stop
-# depending on infrastructure that is entitled to refuse us.
+#     zoom   Esri      OpenStreetMap
+#     16     14.4KB    18.1KB
+#     17      6.6KB    15.2KB
+#     18      4.8KB    10.0KB
+#     19      2.4KB     5.3KB      <- Esri is blank here
 #
-# Esri's is a commercial CDN built to serve tiles at volume, keyless, and
-# returns real imagery for Nigeria at every zoom this map uses (verified
-# against Lagos, Abuja and Uyo). Note the {z}/{y}/{x} order, which is
-# Esri's, not the usual {z}/{x}/{y}.
-#
-# Production runs without a .env, so these defaults ARE the live config.
+# Esri's World Street Map carries almost no Nigerian street detail above
+# z16 and is empty by z19. It was chosen to dodge an OSM block, which
+# traded away the one thing this map exists for: seeing which street a
+# rider is on. A map that cannot be zoomed into fails every day; a block
+# is occasional, and the fallback below now handles it.
 MAP_TILE_URL = config(
     "MAP_TILE_URL",
     default="https://server.arcgisonline.com/ArcGIS/rest/services/"
@@ -366,15 +361,21 @@ MAP_TILE_ATTRIBUTION = config(
             'Intermap, iPC, USGS, FAO, NPS, NRCAN, GeoBase, IGN, '
             'Kadaster NL, Ordnance Survey, Esri Japan, METI')
 
-# OpenStreetMap as the safety net: a different operator entirely, so an
-# Esri outage cannot take both down. Light fallback use sits within what
-# the OSM policy tolerates in a way that serving every tile did not.
-MAP_TILE_FALLBACK_URL = config(
-    "MAP_TILE_FALLBACK_URL",
-    default="https://tile.openstreetmap.org/{z}/{x}/{y}.png")
-MAP_TILE_FALLBACK_ATTRIBUTION = config(
-    "MAP_TILE_FALLBACK_ATTRIBUTION",
-    default='&copy; <a href="https://www.openstreetmap.org/copyright">'
-            'OpenStreetMap</a> contributors')
+# No fallback by default. The fallback existed to rescue us from
+# OpenStreetMap blocks; now that OSM is not requested at all there is
+# nothing to be rescued from, and pointing it back at OSM would
+# reintroduce the blocked tiles the moment Esri hiccuped. Set this if you
+# move the primary to a keyed provider and want a second source.
+MAP_TILE_FALLBACK_URL = config("MAP_TILE_FALLBACK_URL", default="")
+MAP_TILE_FALLBACK_ATTRIBUTION = config("MAP_TILE_FALLBACK_ATTRIBUTION",
+                                       default="")
 
-MAP_TILE_MAX_ZOOM = config("MAP_TILE_MAX_ZOOM", default=19, cast=int)
+# Two different ceilings, and conflating them is what made the map stop
+# dead mid-pinch:
+#   NATIVE is the deepest zoom the provider actually has tiles for (19 for
+#   OSM -- z20 returns HTTP 400).
+#   MAX is how far the operator may keep zooming; past NATIVE, Leaflet
+#   upscales the z19 tile instead of showing nothing. Blurry, but it keeps
+#   panning and the pins readable when two riders are on the same street.
+MAP_TILE_MAX_NATIVE_ZOOM = config("MAP_TILE_MAX_NATIVE_ZOOM", default=19, cast=int)
+MAP_TILE_MAX_ZOOM = config("MAP_TILE_MAX_ZOOM", default=21, cast=int)

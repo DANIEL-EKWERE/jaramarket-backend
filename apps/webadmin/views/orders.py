@@ -325,6 +325,7 @@ def logistics_map_view(request):
         "tile_fallback_url": settings.MAP_TILE_FALLBACK_URL,
         "tile_fallback_attribution": settings.MAP_TILE_FALLBACK_ATTRIBUTION,
         "tile_max_zoom": settings.MAP_TILE_MAX_ZOOM,
+        "tile_max_native_zoom": settings.MAP_TILE_MAX_NATIVE_ZOOM,
     })
 
 

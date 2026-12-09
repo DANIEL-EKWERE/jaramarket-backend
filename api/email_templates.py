@@ -132,12 +132,21 @@ def otp_email(otp, purpose="verify your email"):
 
 # ── Orders ────────────────────────────────────────────────────────────────────
 
-def order_placed_email(firstname, order_ref, total, items_count, resume_text=None):
-    """`resume_text` is set when the order arrived after the dispatch cutoff --
-    say when shopping actually starts rather than implying it's underway."""
+def order_placed_email(firstname, order_ref, total, items_count,
+                       resume_text=None, closure_lead=None):
+    """`resume_text` is set when the order fell outside the dispatch window --
+    say when shopping actually starts rather than implying it's underway.
+
+    `closure_lead` carries WHY it was deferred ("We're not open yet." before opening,
+    "We've closed for the day." after the cutoff). The two are not
+    interchangeable: an order placed at 06:44 waits about an hour, and
+    telling that customer we have closed for the day describes an overnight
+    wait that is not happening.
+    """
     lead = (f"Hi {firstname}, we've received your order — thank you."
             if resume_text else
             f"Hi {firstname}, your order has been received and is being processed.")
+    closure = closure_lead or "We've closed for the day."
     body = (
         _h2("Order Placed Successfully!")
         + _p(lead)
@@ -147,7 +156,7 @@ def order_placed_email(firstname, order_ref, total, items_count, resume_text=Non
             _row("Items", str(items_count)),
             _row("Status", "Scheduled" if resume_text else "Pending"),
         )
-        + (_box(_p(f"<strong>We've closed for the day.</strong> Your order is "
+        + (_box(_p(f"<strong>{closure}</strong> Your order is "
                    f"safe with us — our vendors start shopping it "
                    f"<strong>{resume_text}</strong>. Nothing extra has been "
                    f"charged, and we'll let you know the moment a vendor "

@@ -40,58 +40,14 @@ class Lga(TimestampedModel):
         return self.name
 
 
-class ServiceArea(TimestampedModel):
-    """Where Jaramarket will accept orders.
-
-    Deliberately an ALLOWLIST with a safe empty state: while the table holds
-    no active rows the whole country is served, so deploying this cannot
-    silently stop every order. Add one row and only those places are served
-    from then on.
-
-    A row with no LGA covers the entire state; adding LGA rows narrows it to
-    exactly those LGAs.
-    """
-    state = models.ForeignKey(State, on_delete=models.CASCADE, db_column="state_id",
-                              related_name="service_areas")
-    lga = models.ForeignKey(Lga, on_delete=models.CASCADE, db_column="lga_id",
-                            null=True, blank=True, related_name="service_areas")
-    is_active = models.BooleanField(default=True)
-    note = models.CharField(max_length=255, null=True, blank=True)
-
-    class Meta:
-        db_table = "service_areas"
-        unique_together = (("state", "lga"),)
-
-    def __str__(self):
-        where = f"{self.state.name} → {self.lga.name}" if self.lga_id else f"{self.state.name} (all LGAs)"
-        return where if self.is_active else f"{where} (inactive)"
-
-
-class ExpansionRequest(TimestampedModel):
-    """A customer we had to turn away, and where they were.
-
-    Demand from places we don't serve yet is the most direct signal of where
-    to open next, and it is only visible if we record it at the moment of
-    refusal -- the customer rarely tells us twice.
-    """
-    state = models.ForeignKey(State, on_delete=models.SET_NULL, null=True, blank=True,
-                              db_column="state_id", related_name="expansion_requests")
-    lga = models.ForeignKey(Lga, on_delete=models.SET_NULL, null=True, blank=True,
-                            db_column="lga_id", related_name="expansion_requests")
-    # Free text from the address, kept for places our geo tables don't name.
-    city = models.CharField(max_length=255, null=True, blank=True)
-    user = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True,
-                             db_column="user_id", related_name="expansion_requests")
-    request_count = models.IntegerField(default=1)
-    last_requested_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        db_table = "expansion_requests"
-
-    def __str__(self):
-        where = self.lga.name if self.lga_id else (self.city or "Unknown")
-        state = f", {self.state.name}" if self.state_id else ""
-        return f"{where}{state} — {self.request_count} request(s)"
+# NOTE: this file once declared ServiceArea and ExpansionRequest TWICE.
+# Python kept whichever came last, so the first pair was dead code that
+# Django still tried to register -- the source of the
+# "Model 'geo.servicearea' was already registered" warnings in every
+# management command. The discarded ExpansionRequest was not a harmless
+# duplicate either: it had a `user` ForeignKey the surviving one does not,
+# so any code written against it would have failed at runtime.
+# The surviving definitions are the ones record_expansion_interest() uses.
 
 
 class ServiceArea(TimestampedModel):

@@ -71,67 +71,127 @@ provider that starts refusing us can be swapped without a deploy.
     // the rider pins and the polling down with the tiles. That happens on
     // any deploy where this template lands without the matching view, so
     // the page defaults for itself rather than trusting the context.
-    // Esri primary, OpenStreetMap fallback -- see MAP_TILE_* in settings
-    // for why round this way. These literals must match those defaults:
-    // they are what runs when this template is deployed without the view.
+    // See MAP_TILE_* in settings. These literals must match those
+    // defaults: they are what runs when this template is deployed without
+    // the matching view.
+    //
+    // maxNativeZoom is the deepest zoom the provider HAS tiles for;
+    // maxZoom is how far the operator may keep going. Setting only maxZoom
+    // is what made the map stop dead: past the provider's real limit it
+    // had nothing to draw. With both, Leaflet upscales the deepest real
+    // tile instead, so zoom stays continuous.
     const TILE = {
+        // Esri, NOT OpenStreetMap. OSM blocked this dashboard three times;
+        // the third time the automatic fallback did not rescue it either,
+        // and a map nobody can read is worse than a coarse one. Not
+        // requesting OSM at all is the only thing that cannot be blocked.
+        //
+        // The cost is real: Esri has little Nigerian street detail above
+        // z16. The fix for that is a keyed provider (MapTiler's free tier
+        // serves OSM data from a commercial CDN) -- set MAP_TILE_URL and
+        // this literal stops mattering.
         url: "{{ tile_url|escapejs }}" ||
             'https://server.arcgisonline.com/ArcGIS/rest/services/' +
             'World_Street_Map/MapServer/tile/{z}/{y}/{x}',
         attribution: "{{ tile_attribution|escapejs }}" ||
             'Tiles &copy; Esri',
-        maxZoom: parseInt("{{ tile_max_zoom|escapejs }}", 10) || 19,
+        maxZoom: parseInt("{{ tile_max_zoom|escapejs }}", 10) || 21,
+        maxNativeZoom:
+            parseInt("{{ tile_max_native_zoom|escapejs }}", 10) || 19,
     };
     const FALLBACK = {
-        url: "{{ tile_fallback_url|escapejs }}" ||
-            'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-        attribution: "{{ tile_fallback_attribution|escapejs }}" ||
-            '&copy; OpenStreetMap contributors',
+        url: "{{ tile_fallback_url|escapejs }}" || '',
+        attribution: "{{ tile_fallback_attribution|escapejs }}" || '',
     };
 
-    const map = L.map('rider-map', { zoomControl: true })
+    const map = L.map('rider-map', { zoomControl: true, maxZoom: TILE.maxZoom })
         .setView([9.0820, 8.6753], 6);   // Nigeria, until we have a rider
 
-    let tiles = L.tileLayer(TILE.url, {
-        maxZoom: TILE.maxZoom,
-        attribution: TILE.attribution,
-    }).addTo(map);
+    // Tiles are fetched rather than set as <img src>, because the status
+    // code is the only honest signal here.
+    //
+    // OpenStreetMap answers a blocked client with HTTP 403 AND a valid
+    // grey "Access blocked" PNG. An <img> renders that perfectly happily
+    // and fires `load`, not `error`, so Leaflet sees nothing wrong and the
+    // map quietly fills with warning squares.
+    //
+    // A single startup probe is not enough either: OSM blocks partially,
+    // rate-limiting a wide desktop viewport's 30+ simultaneous tiles while
+    // letting one probe through. That is exactly how this failed in
+    // production -- probe 200, every real tile 403. Checking EVERY tile is
+    // what closes it. Both providers send access-control-allow-origin, so
+    // reading the status cross-origin is allowed.
+    const StatusAwareLayer = L.TileLayer.extend({
+        createTile: function (coords, done) {
+            const img = document.createElement('img');
+            img.alt = '';
+            const url = this.getTileUrl(coords);
+            fetch(url, { credentials: 'omit' })
+                .then(function (response) {
+                    if (!response.ok) {
+                        throw new Error('HTTP ' + response.status);
+                    }
+                    return response.blob();
+                })
+                .then(function (blob) {
+                    const objectUrl = URL.createObjectURL(blob);
+                    // Revoke once decoded or the page leaks a blob per tile,
+                    // and this map pans for hours on a dispatch desk.
+                    img.onload = function () { URL.revokeObjectURL(objectUrl); };
+                    img.src = objectUrl;
+                    done(null, img);
+                })
+                .catch(function (err) {
+                    done(err, img);
+                });
+            return img;
+        },
+    });
+
+    function layerFor(source, nativeZoom) {
+        return new StatusAwareLayer(source.url, {
+            maxZoom: TILE.maxZoom,
+            maxNativeZoom: nativeZoom,
+            attribution: source.attribution,
+        });
+    }
+
+    let tiles = layerFor(TILE, TILE.maxNativeZoom).addTo(map);
 
     let swapped = false;
     function useFallback(why) {
         if (swapped || !FALLBACK.url) return;
         swapped = true;
         map.removeLayer(tiles);
-        tiles = L.tileLayer(FALLBACK.url, {
-            maxZoom: TILE.maxZoom,
-            attribution: FALLBACK.attribution,
-        }).addTo(map);
+        // Esri runs out of Nigerian detail well before OSM does, so the
+        // fallback upscales from a shallower tile rather than drawing the
+        // empty ones it serves at high zoom.
+        tiles = layerFor(FALLBACK, Math.min(TILE.maxNativeZoom, 17));
+        tiles.on('tileerror', countError);
+        tiles.addTo(map);
         console.warn('Switched to fallback map tiles: ' + why);
+        // Remember for this tab: once OSM has started refusing us it keeps
+        // refusing for a while, and re-asking on every page load just earns
+        // more 403s.
+        try {
+            sessionStorage.setItem('mapTilesBlocked', '1');
+        } catch (e) { /* private mode */ }
     }
 
-    // OpenStreetMap answers a client it has blocked with HTTP 403 and a
-    // grey "Access blocked" PNG. The browser renders that image happily,
-    // so Leaflet never reports a tile error -- the map just quietly fills
-    // with warning squares, which is the worst possible failure for a
-    // dispatch screen. Read the status code directly instead; the tile
-    // servers send access-control-allow-origin, so this is allowed.
-    function probeUrl(tpl) {
-        return tpl.replace('{z}', '6').replace('{x}', '32')
-                  .replace('{y}', '31').replace('{r}', '')
-                  .replace('{s}', 'a');
-    }
-    fetch(probeUrl(TILE.url), { cache: 'no-store' })
-        .then(function (r) {
-            if (!r.ok) useFallback('HTTP ' + r.status + ' from the tile server');
-        })
-        .catch(function () { useFallback('tile server unreachable'); });
-
-    // Still worth listening: a genuine network failure does raise this.
+    // Two failures is a pattern, not a dropped packet. The whole viewport
+    // fails together when blocked, so this fires almost immediately.
     let tileErrors = 0;
-    tiles.on('tileerror', function () {
+    function countError() {
         tileErrors += 1;
-        if (tileErrors >= 5) useFallback('repeated tile errors');
-    });
+        if (tileErrors >= 2) useFallback(tileErrors + ' tile errors');
+    }
+    tiles.on('tileerror', countError);
+
+    try {
+        if (sessionStorage.getItem('mapTilesBlocked') === '1') {
+            useFallback('blocked earlier in this session');
+        }
+    } catch (e) { /* private mode */ }
 
     const markers = new Map();
     let fitted = false;

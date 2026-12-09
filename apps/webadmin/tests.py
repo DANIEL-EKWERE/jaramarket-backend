@@ -25,39 +25,53 @@ def _render():
         "tile_fallback_url": settings.MAP_TILE_FALLBACK_URL,
         "tile_fallback_attribution": settings.MAP_TILE_FALLBACK_ATTRIBUTION,
         "tile_max_zoom": settings.MAP_TILE_MAX_ZOOM,
+        "tile_max_native_zoom": settings.MAP_TILE_MAX_NATIVE_ZOOM,
     })
 
 
 class LogisticsMapTemplateTests(SimpleTestCase):
-    def test_both_tile_sources_reach_the_page(self):
+    def test_primary_tile_source_reaches_the_page(self):
         html = _render()
         self.assertIn(settings.MAP_TILE_URL, html)
-        self.assertIn(settings.MAP_TILE_FALLBACK_URL, html)
 
-    def test_fallback_is_a_different_operator_from_the_primary(self):
-        """A fallback on the same host would be blocked by the same ban."""
-        def host(url):
-            return url.split("/")[2].split(".")[-2]
-        self.assertNotEqual(host(settings.MAP_TILE_URL),
-                            host(settings.MAP_TILE_FALLBACK_URL))
-
-    def test_page_probes_the_status_code_rather_than_trusting_tileerror(self):
+    def test_openstreetmap_is_not_requested(self):
+        """OSM blocked this dashboard three times. The only reliable cure
+        was to stop asking: a provider that refuses us cannot be detected
+        around, and a map of grey warning squares is worse than a coarse
+        one. Re-pointing either source at OSM brings the blocks back."""
         html = _render()
-        self.assertIn("fetch(probeUrl(TILE.url)", html)
+        self.assertNotIn("tile.openstreetmap.org", html)
+        self.assertNotIn("tile.openstreetmap.org", settings.MAP_TILE_URL)
+        self.assertNotIn("tile.openstreetmap.org",
+                         settings.MAP_TILE_FALLBACK_URL or "")
+
+    def test_every_tile_status_is_checked_not_just_one_probe(self):
+        """A single startup probe cannot see a PARTIAL block.
+
+        OpenStreetMap rate-limits a wide viewport's 30+ simultaneous tiles
+        while letting one probe through, so the probe returned 200 while
+        every real tile returned 403 -- and because a browser renders the
+        403 "Access blocked" PNG as a successful image load, nothing in the
+        page noticed. Fetching each tile is what closes that.
+        """
+        html = _render()
+        self.assertIn("createTile", html)
+        self.assertIn("response.ok", html)
         self.assertIn("useFallback", html)
+        self.assertNotIn("probeUrl", html,
+                         "the single-probe approach missed partial blocks")
 
-    def test_probe_substitutes_every_placeholder(self):
-        """A leftover {z}/{x}/{y}/{r}/{s} would make the probe 404 and
-        swap to the fallback on every single page load."""
+    def test_blob_urls_are_revoked(self):
+        """One blob per tile, on a map that pans for hours, is a leak."""
         html = _render()
-        start = html.index("function probeUrl")
-        # Fixed window rather than brace-matching: the body is full of
-        # brace literals ('{z}' and friends), so scanning for a closing
-        # brace lands inside one of them.
-        body = html[start:start + 400]
-        for token in ("{z}", "{x}", "{y}", "{r}", "{s}"):
-            self.assertIn("'%s'" % token, body,
-                          "probeUrl does not replace %s" % token)
+        self.assertIn("createObjectURL", html)
+        self.assertIn("revokeObjectURL", html)
+
+    def test_fallback_triggers_on_few_errors(self):
+        """The whole viewport fails together when blocked, so waiting for
+        a long run of errors just means staring at warning squares."""
+        html = _render()
+        self.assertIn("tileErrors >= 2", html)
 
     def test_no_unrendered_template_comment_leaks_into_the_page(self):
         """Django only closes {# #} on a single line; a multi-line one is
@@ -66,10 +80,9 @@ class LogisticsMapTemplateTests(SimpleTestCase):
         self.assertNotIn("{#", html)
         self.assertNotIn("{% comment", html)
 
-    def test_attribution_is_present_for_whichever_source_is_used(self):
-        """Both OSM and Esri require visible credit."""
+    def test_attribution_is_present(self):
+        """Esri requires visible credit."""
         html = _render()
-        self.assertIn("OpenStreetMap", html)
         self.assertIn("Esri", html)
 
 
@@ -128,9 +141,9 @@ class LogisticsMapScriptTests(SimpleTestCase):
         """Degrading to a blank map would be its own silent failure."""
         js = _map_script(render_to_string(
             "webadmin/orders/logistics_map.html", {}))
-        self.assertIn("tile.openstreetmap.org", js)
         self.assertIn("server.arcgisonline.com", js)
         self.assertIn("|| 19", js)
+        self.assertNotIn("tile.openstreetmap.org", js)
 
 
 class TileDefaultDriftTests(SimpleTestCase):
@@ -150,6 +163,8 @@ class TileDefaultDriftTests(SimpleTestCase):
         self.assertIn(settings.MAP_TILE_URL, collapsed)
 
     def test_fallback_default_matches_settings(self):
+        if not settings.MAP_TILE_FALLBACK_URL:
+            self.skipTest("no fallback configured")
         collapsed = self._template_source().replace("' +\n            '", "")
         self.assertIn(settings.MAP_TILE_FALLBACK_URL, collapsed)
 
@@ -163,3 +178,36 @@ class TileDefaultDriftTests(SimpleTestCase):
             url = url.replace(token, value)
         self.assertNotIn("{", url, "probe left a placeholder unsubstituted")
         self.assertTrue(url.startswith("https://"))
+
+
+class ZoomCeilingTests(SimpleTestCase):
+    """Two ceilings, deliberately different.
+
+    Operators reported the map refusing to zoom further and losing street
+    names. Cause: only maxZoom was set, so past the provider's real tile
+    depth Leaflet had nothing to draw and stopped. maxNativeZoom tells it
+    where the real tiles end so it can upscale beyond that instead.
+    """
+
+    def test_users_can_zoom_past_the_providers_real_tile_depth(self):
+        self.assertGreater(settings.MAP_TILE_MAX_ZOOM,
+                           settings.MAP_TILE_MAX_NATIVE_ZOOM,
+                           "maxZoom must exceed maxNativeZoom or zoom stops "
+                           "dead at the provider's limit")
+
+    def test_native_zoom_does_not_exceed_what_osm_actually_serves(self):
+        """tile.openstreetmap.org returns HTTP 400 at z20; asking for tiles
+        that do not exist is what produces blank squares."""
+        self.assertLessEqual(settings.MAP_TILE_MAX_NATIVE_ZOOM, 19)
+
+    def test_both_ceilings_reach_the_page(self):
+        html = _render()
+        self.assertIn("maxNativeZoom", html)
+        self.assertIn(str(settings.MAP_TILE_MAX_NATIVE_ZOOM), html)
+
+    def test_primary_is_a_provider_that_does_not_block_us(self):
+        """Esri has less Nigerian detail above z16 than OSM, and that is a
+        knowingly accepted cost: OSM blocked us repeatedly and detection
+        could not make a blocked map usable. A keyed provider restores the
+        detail without the blocks -- set MAP_TILE_URL to adopt one."""
+        self.assertIn("arcgisonline.com", settings.MAP_TILE_URL)
