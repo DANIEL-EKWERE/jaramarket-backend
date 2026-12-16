@@ -204,6 +204,24 @@ def catalogue_access(state_id=None, lga_id=None, latitude=None, longitude=None):
                 "radius_km": radius}
 
     # Gate 3 -- the boundary allowance, which only coordinates can settle.
+    #
+    # Deliberately NOT applied when the customer has named their LGA.
+    #
+    # The coordinates we get are the PHONE's, not the delivery address's.
+    # Someone standing in Uyo who picks Essien Udim as their delivery area
+    # is measured as 0km from the Uyo market, so the allowance waves them
+    # through however small the radius -- which looked exactly like the
+    # radius setting being ignored.
+    #
+    # An explicit LGA is a statement about where the order is GOING, and it
+    # beats a guess based on where the phone happens to be. The allowance
+    # still does its job for the case it was written for: a customer with
+    # no saved LGA at all, judged purely on position.
+    if lga_id:
+        return {"visible": False, "reason": "lga_not_served",
+                "message": _coming_soon_message(state_id, lga_id),
+                "radius_km": radius}
+
     if has_coords:
         market, km = nearest_operating_market(latitude, longitude)
         if market is not None and km is not None and km <= radius:

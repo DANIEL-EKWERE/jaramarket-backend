@@ -127,10 +127,13 @@ def order_status_notification(user, order, status):
     }, channels=("database", "fcm"))
     if status == "cancelled":
         html = order_cancelled_refund_email(user.firstname or user.email, order.reference, order.total)
-        send_email(user.email, f"Order #{order.reference} Cancelled — Refund Processed", msg, html=html)
+        send_email(user.email,
+                   f"Your {_order_title(order)} was cancelled — refund processed",
+                   msg, html=html)
     else:
         html = order_status_email(user.firstname or user.email, order.reference, status, msg)
-        send_email(user.email, f"Order #{order.reference} — {title}", msg, html=html)
+        send_email(user.email, f"Your {_order_title(order)} — {title}",
+                   msg, html=html)
     return result
 
 
@@ -166,13 +169,12 @@ def order_item_status_notification(user, order_item, status):
     }, channels=("database", "fcm"))
 
 
-def _order_label(order, max_names=2):
-    """Name an order by what's in it.
+def _order_contents(order, max_names=2):
+    """Just the food in an order: "Egusi Soup", "Egusi Soup and Rice",
+    "Egusi Soup, Rice and 2 more".
 
-    "Your order #ORD-8US4KQ..." means nothing to a customer -- they remember
-    the food, not the reference. Falls back to the reference only when there
-    is nothing nameable (and it still travels in the payload either way, so
-    support can always look it up).
+    No possessive, so the same phrase works for a customer ("your X order")
+    and a vendor ("a new X order"). None when nothing is nameable.
     """
     names = []
     for item in order.items.all():
@@ -184,13 +186,36 @@ def _order_label(order, max_names=2):
         if name and name not in names:
             names.append(name)
     if not names:
-        return f"order #{order.reference}"
-    if len(names) == 1:
-        return f"your {names[0]} order"
+        return None
     if len(names) <= max_names:
-        return f"your {' and '.join(names)} order"
-    return (f"your {', '.join(names[:max_names])} and "
-            f"{len(names) - max_names} more order")
+        return " and ".join(names)
+    return (f"{', '.join(names[:max_names])} and "
+            f"{len(names) - max_names} more")
+
+
+def _order_title(order, max_names=2):
+    """How an order is named in an email SUBJECT: "Egusi Soup order".
+
+    No possessive and no leading capital assumption, so it drops into a
+    subject line cleanly. Subjects used to lead with the reference, which
+    a customer has never seen before and cannot match to anything they
+    did. The reference is still in every email body's details table, so
+    support can still be given it.
+    """
+    contents = _order_contents(order, max_names)
+    return f"{contents} order" if contents else f"order #{order.reference}"
+
+
+def _order_label(order, max_names=2):
+    """Name an order by what's in it.
+
+    "Your order #ORD-8US4KQ..." means nothing to a customer -- they remember
+    the food, not the reference. Falls back to the reference only when there
+    is nothing nameable (and it still travels in the payload either way, so
+    support can always look it up).
+    """
+    contents = _order_contents(order, max_names)
+    return f"your {contents} order" if contents else f"order #{order.reference}"
 
 
 def _order_item_label(order_item):
@@ -241,9 +266,10 @@ def order_items_unavailable_notification(user, order, order_items):
     if user.email:
         html = order_item_unavailable_email(user.firstname or user.email,
                                             order.reference, names)
-        subject = ("Action needed: an item in order" if len(names) == 1
-                   else "Action needed: items in order")
-        send_email(user.email, f"{subject} #{order.reference}", msg, html=html)
+        what = "an item" if len(names) == 1 else "items"
+        send_email(user.email,
+                   f"Action needed: {what} in your {_order_title(order)}",
+                   msg, html=html)
     return result
 
 
@@ -279,7 +305,8 @@ def order_item_forgone_notification(user, order, order_item, refund,
         html = order_item_forgone_email(user.firstname or user.email,
                                         order.reference, name, refund,
                                         order.total, automatic=automatic)
-        send_email(user.email, f"Item removed from order #{order.reference}",
+        send_email(user.email,
+                   f"Item removed from your {_order_title(order)}",
                    msg, html=html)
     return result
 
@@ -343,18 +370,28 @@ def payment_notification(user, amount, status, reference):
 def new_order_notification(vendor_user, order):
     from .email_templates import new_order_vendor_email
     items_count = order.items.count()
-    msg = f"You have a new order #{order.reference} waiting for you."
+    # Named by its food, like every other notification. A vendor deciding
+    # whether to accept cares what they would be shopping for; the
+    # reference tells them nothing and still travels in the payload.
+    contents = _order_contents(order)
+    msg = (f"You have a new {contents} order waiting for you." if contents
+           else f"You have a new order #{order.reference} waiting for you.")
     result = notify(vendor_user, "NewOrderNotification", {
         "type": "new_order", "title": "New Order!",
         "message": msg, "order_id": str(order.id),
     }, channels=("database", "fcm"))
     html = new_order_vendor_email(vendor_user.firstname or vendor_user.email,
                                   order.reference, items_count)
-    send_email(vendor_user.email, f"New Order #{order.reference} Available", msg, html=html)
+    send_email(vendor_user.email,
+               f"New {_order_title(order)} available", msg, html=html)
     if vendor_user.phone_number:
         from .services.sms import Termii
-        Termii().send(vendor_user.phone_number,
-                      f"Jaramarket: New order #{order.reference} is available. Open the app to accept it.")
+        Termii().send(
+            vendor_user.phone_number,
+            f"Jaramarket: a new {contents} order is available. Open the app "
+            f"to accept it." if contents else
+            f"Jaramarket: New order #{order.reference} is available. Open "
+            f"the app to accept it.")
     return result
 
 
@@ -456,11 +493,12 @@ def order_placed_notification(user, order):
 
         # Lead with the closure, not the order reference: the one thing the
         # customer needs from this message is when anything will happen.
-        msg = (f"{lead} Your order #{order.reference} "
+        msg = (f"{lead} {_order_label(order).capitalize()} "
                f"will be shopped {resume_text} and delivered {when}.")
         title = f"Order Placed — arriving {when}"
     else:
-        msg = f"Your order #{order.reference} has been placed successfully."
+        label = _order_label(order)
+        msg = f"{label[:1].upper()}{label[1:]} has been placed successfully."
         title = "Order Placed"
         resume_text = None
         lead = None
@@ -473,9 +511,10 @@ def order_placed_notification(user, order):
     html = order_placed_email(user.firstname or user.email, order.reference,
                               float(order.total), items_count,
                               resume_text=resume_text, closure_lead=lead)
-    subject = (f"Order #{order.reference} received — {lead.rstrip('.').lower()}"
+    subject = (f"Your {_order_title(order)} is in — "
+               f"{lead.rstrip('.').lower()}"
                if resume_text
-               else f"Order #{order.reference} Placed Successfully")
+               else f"Your {_order_title(order)} has been placed")
     send_email(user.email, subject, msg, html=html)
 
 
