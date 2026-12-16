@@ -408,10 +408,11 @@ def order_item_offer_notification(vendor_user, order_item, market):
     return result
 
 
-def otp_notification(user_email, otp, purpose="verify your email"):
+def otp_notification(user_email, otp, purpose="verify your email", ttl_minutes=15):
     from .email_templates import otp_email
-    html = otp_email(otp, purpose)
-    return send_email(user_email, "Your Jaramarket OTP", f"Your OTP is {otp}. It expires in 15 minutes.", html=html)
+    html = otp_email(otp, purpose, ttl_minutes)
+    return send_email(user_email, "Your Jaramarket OTP",
+                      f"Your OTP is {otp}. It expires in {ttl_minutes} minutes.", html=html)
 
 
 def welcome_notification(user):

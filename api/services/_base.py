@@ -11,6 +11,11 @@ from apps.finance.models import Wallet
 USER_TYPE = "App\\Models\\User"
 ORDER_TYPE = "App\\Models\\Order"
 OTP_TTL_MINUTES = 15
+# Password reset is tighter: the code must be entered within 2 minutes.
+# Once check-otp has accepted it, the customer gets a further window to
+# type the new password, so a slow typist isn't bounced at the last step.
+RESET_OTP_TTL_MINUTES = 2
+RESET_SET_PASSWORD_MINUTES = 10
 
 
 # Claim carrying the device session, read back by

@@ -7,7 +7,7 @@ from rest_framework.permissions import AllowAny
 
 from api.utils import error, success
 from api.services import LoginService, UserRegistrationService
-from api.services._base import USER_TYPE
+from api.services._base import OTP_TTL_MINUTES, RESET_OTP_TTL_MINUTES, USER_TYPE
 from .models import Roles, User
 from .serializers import (
     ChangePasswordSerializer, LoginSerializer, OtpSerializer,
@@ -42,8 +42,20 @@ def resend_otp(request):
     email = request.data.get("email")
     if not email:
         return error("Email is required", status=422)
-    _reg.send_otp(email)
-    return success("An OTP has been sent to your email address. It expires after 15 minutes.", None, status=201)
+    # The forgot-password screen resends with purpose=reset, which gets the
+    # short reset expiry; sign-up verification keeps the standard one.
+    if request.data.get("purpose") == "reset":
+        _, delivered = _reg.send_otp(email, purpose="reset your password",
+                                     ttl_minutes=RESET_OTP_TTL_MINUTES)
+        ttl = RESET_OTP_TTL_MINUTES
+    else:
+        _, delivered = _reg.send_otp(email)
+        ttl = OTP_TTL_MINUTES
+    if not delivered:
+        return error(
+            "We could not send the code right now. Please try again in a "
+            "moment.", status=502)
+    return success(f"An OTP has been sent to your email address. It expires after {ttl} minutes.", None, status=201)
 
 
 @api_view(["POST"])
@@ -69,7 +81,9 @@ def check_otp(request):
     ser = OtpSerializer(data=request.data)
     ser.is_valid(raise_exception=True)
     try:
-        _reg.validate_otp(ser.validated_data["email"], ser.validated_data["otp"], consume=False)
+        _reg.validate_otp(ser.validated_data["email"], ser.validated_data["otp"],
+                          consume=False, ttl_minutes=RESET_OTP_TTL_MINUTES,
+                          mark_checked=True)
     except ValueError as e:
         return error(str(e), status=400)
     return success("OTP is valid")
@@ -134,8 +148,18 @@ def forgot_password(request):
     user = User.objects.filter(email=email).first() if email else None
     if not user or not user.is_active:
         return error("User account not found or inactive", status=500)
-    _reg.send_otp(user.email)
-    return success("An OTP has been sent to your email address. It expires after 15 minutes.", [], status=201)
+    # Report the truth. send_email swallows its own exceptions, so
+    # without checking this the endpoint says "an OTP has been sent"
+    # even when the mailer is misconfigured and nothing left the server
+    # -- the customer then waits for a code that does not exist.
+    _, delivered = _reg.send_otp(user.email, purpose="reset your password",
+                                 ttl_minutes=RESET_OTP_TTL_MINUTES)
+    if not delivered:
+        return error(
+            "We could not send the code right now. Please try again in a "
+            "moment.", status=502)
+    return success(f"An OTP has been sent to your email address. It expires after "
+                   f"{RESET_OTP_TTL_MINUTES} minutes.", [], status=201)
 
 
 @api_view(["POST"])
@@ -358,7 +382,11 @@ def pin_clear(request):
 
 @api_view(["POST"])
 def pin_request_reset(request):
-    _reg.send_otp(request.user.email)
+    _, delivered = _reg.send_otp(request.user.email)
+    if not delivered:
+        return error(
+            "We could not send the code right now. Please try again in a "
+            "moment.", status=502)
     return success("An OTP has been sent to your email to reset your PIN.")
 
 

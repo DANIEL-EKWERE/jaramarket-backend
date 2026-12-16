@@ -27,6 +27,21 @@ class CorporatePricingTests(TestCase):
                               "shopping_type": "individual"}]}
         self.assertEqual(self.svc._calculate_subtotal(data), Decimal("7000"))
 
+    def _individual(self, *lines):
+        return {"product_id": self.jollof.id, "quantity": 1, "shopping_type": "individual",
+                "ingredients": [{"ingredient_id": i, "quantity": q, "price": p} for i, q, p in lines]}
+
+    def test_individual_is_charged_what_the_cart_shows(self):
+        # Customer bumped rice to 3 and set a custom oil price; salt-free
+        # recipe means only these two lines.
+        data = {"products": [self._individual((self.rice.id, 3, 2000), (self.oil.id, 1, 2500))]}
+        self.assertEqual(self.svc._calculate_subtotal(data), Decimal("8500"))
+
+    def test_individual_price_below_server_price_is_rejected(self):
+        data = {"products": [self._individual((self.rice.id, 1, 1))]}
+        with self.assertRaisesMessage(ValueError, "at least"):
+            self.svc._calculate_subtotal(data)
+
     def test_corporate_uses_customer_prices(self):
         data = {"products": [self._corporate((self.rice.id, 1, 60000), (self.oil.id, 2, 50000))]}
         self.assertEqual(self.svc._calculate_subtotal(data), Decimal("160000"))

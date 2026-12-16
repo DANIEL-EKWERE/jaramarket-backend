@@ -117,10 +117,10 @@ def welcome_email(firstname):
 
 # ── OTP ───────────────────────────────────────────────────────────────────────
 
-def otp_email(otp, purpose="verify your email"):
+def otp_email(otp, purpose="verify your email", ttl_minutes=15):
     body = (
         _h2("Your One-Time Password")
-        + _p(f"Use the OTP below to {purpose}. It expires in <strong>15 minutes</strong>.")
+        + _p(f"Use the OTP below to {purpose}. It expires in <strong>{ttl_minutes} minutes</strong>.")
         + _box(
             f'<p style="margin:0;font-size:36px;font-weight:bold;color:{BRAND_COLOR};letter-spacing:8px;text-align:center;">{otp}</p>',
             color="#f0f7f0", border=BRAND_COLOR

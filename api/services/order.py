@@ -176,24 +176,50 @@ class OrderService:
     def _is_corporate(pd):
         return str(pd.get("shopping_type") or "").lower() == "corporate"
 
-    def _product_lines(self, product, pd):
+    @staticmethod
+    def _lowest_valid_price(ingredient, address):
+        """The least a customer may pay per unit of an ingredient in a food.
+
+        The app prices ingredients for the location the customer is browsing,
+        which can differ from the delivery address, so this is the lowest of
+        the delivery location's price, the base price and any discounted
+        price -- enough to stop a tampered client underpaying without
+        rejecting an honest order priced for another area.
+        """
+        loc = ingredient.get_price_for_location(
+            lga_id=getattr(address, "lga_id", None),
+            state_id=getattr(address, "state_id", None))
+        candidates = [_d(loc["price"]), _d(ingredient.price)]
+        for dp in (loc.get("discounted_price"), ingredient.discounted_price):
+            if dp:
+                candidates.append(_d(dp))
+        return min(c for c in candidates if c > 0) if any(c > 0 for c in candidates) \
+            else Decimal("0")
+
+    def _product_lines(self, product, pd, address=None):
         """Yield (ingredient, unit, unit_price, quantity, shopping_type) for one
         ordered product.
 
-        Individual lines are the recipe at server prices (_recipe_lines).
-        A corporate line is priced from the customer's own per-ingredient
-        prices in `pd["ingredients"]` -- businesses set what they want to
-        spend on each ingredient -- but only for ingredients in the recipe,
-        and never below the admin's `corporate_min_price` setting.
+        The order is charged what the customer's cart shows: the app sends
+        each ingredient line it priced (`pd["ingredients"]`, with the
+        quantities and any custom prices the customer chose), and each line
+        is checked -- the ingredient must be in the recipe and the price may
+        not go below the server's own price (`_lowest_valid_price`), or below
+        the admin's `corporate_min_price` setting for corporate shopping.
+
+        Older clients that send no lines are charged the recipe at server
+        prices (_recipe_lines), as before.
         """
-        if not (self._is_corporate(pd) and pd.get("ingredients")):
+        corporate = self._is_corporate(pd)
+        shopping_type = "corporate" if corporate else "individual"
+        if not pd.get("ingredients"):
             for link, unit_price, quantity in self._recipe_lines(product, pd.get("quantity")):
-                yield link.ingredient, link.unit, unit_price, quantity, "individual"
+                yield link.ingredient, link.unit, unit_price, quantity, shopping_type
             return
 
         links = {link.ingredient_id: link for link in
                  IngredientProduct.objects.filter(product=product).select_related("ingredient")}
-        minimum = _d(_setting("corporate_min_price", 0))
+        corporate_min = _d(_setting("corporate_min_price", 0)) if corporate else Decimal("0")
         for line in pd["ingredients"]:
             link = links.get(int(line.get("ingredient_id") or 0))
             if not link:
@@ -202,16 +228,18 @@ class OrderService:
             if line.get("price") is None:
                 raise ValueError(f"A price is required for {link.ingredient.name}.")
             price = _d(line["price"])
-            if price <= 0 or price < minimum:
+            floor = max(self._lowest_valid_price(link.ingredient, address), corporate_min)
+            if price <= 0 or price < floor:
+                label = "Corporate price" if corporate else "Price"
                 raise ValueError(
-                    f"Corporate price for {link.ingredient.name} must be at least "
-                    f"₦{max(minimum, Decimal('0.01')):,.2f}.")
+                    f"{label} for {link.ingredient.name} must be at least "
+                    f"₦{max(floor, Decimal('0.01')):,.2f}. Please refresh your cart.")
             quantity = int(line.get("quantity") or 1)
             if quantity < 1:
                 raise ValueError("Quantity must be at least 1.")
-            yield link.ingredient, link.unit, price, _d(quantity), "corporate"
+            yield link.ingredient, link.unit, price, _d(quantity), shopping_type
 
-    def _calculate_subtotal(self, data):
+    def _calculate_subtotal(self, data, address=None):
         """Independently resolve the order's subtotal server-side, mirroring
         how _save_food/_save_ingredients price each line item, so the
         service fee is computed against the real order value rather than
@@ -227,7 +255,8 @@ class OrderService:
             product = Product.objects.filter(id=pd["product_id"]).first()
             if not product:
                 raise ValueError(f"Product {pd['product_id']} not found")
-            for _ing, _unit, unit_price, quantity, _type in self._product_lines(product, pd):
+            for _ing, _unit, unit_price, quantity, _type in \
+                    self._product_lines(product, pd, address):
                 subtotal += unit_price * quantity
         return subtotal
 
@@ -312,7 +341,7 @@ class OrderService:
                 state_id=address.state_id, lga_id=address.lga_id,
                 city=address.contact_address)
 
-        subtotal = self._calculate_subtotal(data)
+        subtotal = self._calculate_subtotal(data, address)
         shipping_fee = resolve_delivery_fee(address.state_id, address.lga_id)
         vat = _d(data.get("vat", 0))
         service_charge = calculate_service_fee(subtotal)
@@ -413,7 +442,7 @@ class OrderService:
             if not product:
                 raise ValueError(f"Product {pd['product_id']} not found")
             for ingredient, unit, unit_price, quantity, shopping_type in \
-                    self._product_lines(product, pd):
+                    self._product_lines(product, pd, order.address):
                 b = self._get_bonuses(unit_price, quantity, order, user)
                 OrderItem.objects.create(
                     order=order, product=product, ingredient=ingredient,

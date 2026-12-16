@@ -324,3 +324,45 @@ class SuspendedAccountTests(TestCase):
         self.user.is_active = True
         self.user.save()
         self.assertEqual(self._google().status_code, 200)
+
+
+class ResetOtpExpiryTests(TestCase):
+    def setUp(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.accounts.models import UserOtp
+        self.td, self.now, self.UserOtp = timedelta, timezone.now, UserOtp
+        self.client = APIClient()
+        User.objects.create_user("ada@example.com", "secret123", firstname="Ada",
+                                 lastname="Obi", role=Roles.CUSTOMER, is_active=True)
+
+    def _otp(self, age_minutes):
+        rec = self.UserOtp.objects.create(email="ada@example.com", otp="1234")
+        old = self.now() - self.td(minutes=age_minutes)
+        self.UserOtp.objects.filter(id=rec.id).update(created_at=old, updated_at=old)
+        return rec
+
+    def _check(self):
+        return self.client.post("/api/jaram/check-otp",
+                                {"email": "ada@example.com", "otp": "1234"}, format="json")
+
+    def _reset(self):
+        return self.client.post("/api/jaram/reset-password",
+                                {"email": "ada@example.com", "otp": "1234",
+                                 "password": "newsecret1", "password_confirmation": "newsecret1"},
+                                format="json")
+
+    def test_code_older_than_two_minutes_is_rejected(self):
+        self._otp(3)
+        self.assertEqual(self._check().status_code, 400)
+        self.assertNotIn(self._reset().status_code, (200, 201))
+
+    def test_checked_code_still_resets_after_two_minutes(self):
+        rec = self._otp(1)
+        self.assertEqual(self._check().status_code, 200)
+        # Customer took a while typing the new password.
+        self.UserOtp.objects.filter(id=rec.id).update(
+            created_at=self.now() - self.td(minutes=4))
+        res = self._reset()
+        self.assertIn(res.status_code, (200, 201), res.content)
+        self.assertTrue(User.objects.get(email="ada@example.com").check_password("newsecret1"))

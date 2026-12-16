@@ -7,7 +7,8 @@ from django.utils import timezone
 
 from apps.accounts.models import Roles, User, UserOtp
 from apps.finance.models import Wallet
-from ._base import OTP_TTL_MINUTES, issue_tokens
+from ._base import (OTP_TTL_MINUTES, RESET_OTP_TTL_MINUTES,
+                    RESET_SET_PASSWORD_MINUTES, issue_tokens)
 
 
 class UserRegistrationService:
@@ -40,25 +41,50 @@ class UserRegistrationService:
             if not User.objects.filter(referral_code=code).exists():
                 return code
 
-    def send_otp(self, email, user=None):
+    def send_otp(self, email, user=None, purpose="verify your email",
+                 ttl_minutes=OTP_TTL_MINUTES):
+        """Create an OTP and try to get it to the user.
+
+        Returns (otp, delivered). `delivered` is False when NOTHING
+        reached them -- send_email swallows its exceptions, so without
+        this a misconfigured mailer looks identical to a working one and
+        the caller cheerfully reports "an OTP has been sent".
+
+        Vendors also get it by SMS, so either channel succeeding counts.
+        """
         otp = f"{random.randint(0, 9999):04d}"
         UserOtp.objects.create(email=email, otp=otp)
         from api.notifications import otp_notification
-        otp_notification(email, otp)
-        # Vendors also get OTP via SMS
+        emailed = (otp_notification(email, otp, purpose, ttl_minutes)
+                   or {}).get("sent", False)
+
+        texted = False
         if user is None:
             user = User.objects.filter(email=email).first()
         if user and user.role == Roles.VENDOR and user.phone_number:
             from .sms import Termii
-            Termii().send(user.phone_number, f"Your Jaramarket OTP is {otp}. It expires in 15 minutes.")
-        return otp
+            try:
+                Termii().send(
+                    user.phone_number,
+                    f"Your Jaramarket OTP is {otp}. It expires in {ttl_minutes} minutes.")
+                texted = True
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception(
+                    "OTP SMS failed for %s", email)
+        return otp, bool(emailed or texted)
 
-    def validate_otp(self, email, otp, consume=True):
-        cutoff = timezone.now() - timedelta(minutes=OTP_TTL_MINUTES)
+    def validate_otp(self, email, otp, consume=True, ttl_minutes=OTP_TTL_MINUTES,
+                     mark_checked=False):
+        cutoff = timezone.now() - timedelta(minutes=ttl_minutes)
         rec = (UserOtp.objects.filter(email=email, otp=otp, created_at__gte=cutoff)
                .order_by("-created_at").first())
         if not rec:
             raise ValueError("Invalid or expired OTP")
+        if mark_checked:
+            # updated_at moving past created_at is the "accepted by
+            # check-otp" marker reset_password looks for.
+            rec.save(update_fields=["updated_at"])
         user = User.objects.filter(email=email).first()
         if not user:
             raise ValueError("User not found")
@@ -80,8 +106,29 @@ class UserRegistrationService:
             welcome_notification(user)
         return user
 
+    def _validate_reset_otp(self, email, otp):
+        """A reset code is good if it is under RESET_OTP_TTL_MINUTES old, or
+        if check-otp accepted it in time and that was under
+        RESET_SET_PASSWORD_MINUTES ago."""
+        now = timezone.now()
+        fresh = now - timedelta(minutes=RESET_OTP_TTL_MINUTES)
+        checked = now - timedelta(minutes=RESET_SET_PASSWORD_MINUTES)
+        from django.db.models import F, Q
+        rec = (UserOtp.objects.filter(email=email, otp=otp)
+               .filter(Q(created_at__gte=fresh) |
+                       Q(updated_at__gte=checked,
+                         updated_at__gt=F("created_at") + timedelta(seconds=1)))
+               .order_by("-created_at").first())
+        if not rec:
+            raise ValueError("Invalid or expired OTP")
+        user = User.objects.filter(email=email).first()
+        if not user:
+            raise ValueError("User not found")
+        rec.delete()
+        return user
+
     def reset_password(self, email, otp, new_password):
-        user = self.validate_otp(email, otp)
+        user = self._validate_reset_otp(email, otp)
         user.set_password(new_password)
         user.save(update_fields=["password"])
         return user

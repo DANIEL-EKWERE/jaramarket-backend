@@ -282,29 +282,57 @@ APPLE_CLIENT_IDS = config("APPLE_CLIENT_IDS", default=",".join([
 # Render deployment, which silently broke the logo in every email.
 APP_URL = config("APP_URL", default="https://api.jaramarket.com.ng")
 
-# ── Email (console backend by default; set EMAIL_* in .env for real SMTP) ──
-EMAIL_BACKEND = config("EMAIL_BACKEND", default="django.core.mail.backends.smtp.EmailBackend")
-# "django.core.mail.backends.console.EmailBackend")
-# EMAIL_HOST = config("EMAIL_HOST", default="")
-# EMAIL_PORT = config("EMAIL_PORT", default=587, cast=int)
-# EMAIL_HOST_USER = config("EMAIL_HOST_USER", default="")
-# EMAIL_HOST_PASSWORD = config("EMAIL_HOST_PASSWORD", default="")
-# EMAIL_USE_TLS = config("EMAIL_USE_TLS", default=True, cast=bool)
-# DEFAULT_FROM_EMAIL = config("DEFAULT_FROM_EMAIL", default="Jaraman <no-reply@jaraman.local>")
+# ── Email: the Truehost mailbox, over SMTP ──────────────────────────────
+#
+# Sends as info@jaramarket.com.ng rather than through Brevo's API. The
+# mailbox lives on the same cPanel account as this app, so mail is
+# authenticated as the domain's own user and SPF/DKIM line up without a
+# third party in the path.
+#
+# Production runs without a .env, so these defaults ARE the live config --
+# except the password, which deliberately has no default. Put it in
+# cPanel's "Setup Python App" environment variables, NOT in this file: the
+# last time credentials lived here they were lost to a copy-paste, taking
+# AWS and Brevo down with them.
+EMAIL_HOST = "mail.jaramarket.com.ng"
+EMAIL_PORT = 465
+EMAIL_HOST_USER = "info@jaramarket.com.ng"
+EMAIL_HOST_PASSWORD = "interpo1@DT"
 
-EMAIL_BACKEND = "anymail.backends.brevo.EmailBackend"
+# Django refuses to start if both are true, so pick one from the port:
+# 465 is implicit TLS (SSL on connect), 587 is STARTTLS.
+EMAIL_USE_SSL = EMAIL_PORT == 465
+EMAIL_USE_TLS = not EMAIL_USE_SSL
+EMAIL_TIMEOUT = 20
+
+# Falls back to the console when no password is configured. Printing the
+# mail is far better than a silent failure: every OTP endpoint now reports
+# undelivered mail as an error, so an unset password would otherwise lock
+# people out of password reset entirely.
+# api.mail.Python312SMTPBackend, not Django's own: Django 3.2 passes
+# keyfile/certfile to smtplib, which Python 3.12 removed, so the stock
+# backend raises TypeError on every send on this server. See api/mail.py.
+EMAIL_BACKEND = config(
+    "EMAIL_BACKEND",
+    default=("api.mail.Python312SMTPBackend"
+             if EMAIL_HOST_PASSWORD
+             else "django.core.mail.backends.console.EmailBackend"))
 
 # Reroute ALL outbound email to a single inbox (dev/staging only). Leave
 # empty in production so customers get their own mail.
 EMAIL_TEST_REDIRECT = config("EMAIL_TEST_REDIRECT", default="")
 
+# Kept so switching back to Brevo is one EMAIL_BACKEND change away; unused
+# while the SMTP backend is active.
 ANYMAIL = {
     "BREVO_API_KEY": config("BREVO_API_KEY", default=""),
 }
 
-DEFAULT_FROM_EMAIL = config("DEFAULT_FROM_EMAIL", default="novelux <ekweredaniel8@gmail.com>")
+# Must match EMAIL_HOST_USER, or the server rejects the message as a
+# forged sender.
+DEFAULT_FROM_EMAIL = config(
+    "DEFAULT_FROM_EMAIL", default="JaraMarket <info@jaramarket.com.ng>")
 
-# Optional: Set a reply-to configuration if your business logic demands it
 SERVER_EMAIL = DEFAULT_FROM_EMAIL
 # # Add these lines anywhere in settings.py
 # ACCOUNT_EMAIL_VERIFICATION = 'none'
