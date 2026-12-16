@@ -116,3 +116,124 @@ class ReferralEarningsTests(TestCase):
     def test_per_friend_earned(self):
         data = self.client.get("/api/jaram/my-referrals").json()["data"]
         self.assertEqual(data[0]["earned"], "150.00")
+
+
+class ServiceFeeTiersEndpointTests(TestCase):
+    def test_lists_tiers_publicly(self):
+        from rest_framework.test import APIClient
+        from apps.finance.models import ServiceFeeTier
+        ServiceFeeTier.objects.all().delete()  # a migration seeds defaults
+        ServiceFeeTier.objects.create(min_amount=0, max_amount=10000,
+                                      fee_type="flat", value=1000)
+        ServiceFeeTier.objects.create(min_amount=10000, max_amount=None,
+                                      fee_type="percentage", value=10)
+        res = APIClient().get("/api/jaram/service-fee-tiers")
+        self.assertEqual(res.status_code, 200)
+        data = res.json()["data"]
+        self.assertEqual([t["fee_type"] for t in data], ["flat", "percentage"])
+        self.assertIsNone(data[1]["max_amount"])
+
+
+class CustomerCancelTests(TestCase):
+    def setUp(self):
+        from django.utils import timezone
+        from rest_framework.test import APIClient
+        from apps.accounts.models import Roles, User
+        from apps.finance.models import Wallet
+        from apps.orders.models import Order, OrderItem, OrderItemMarketAttempt
+        from apps.vendors.models import Market
+        self.Attempt = OrderItemMarketAttempt
+        self.Wallet = Wallet
+        self.user = User.objects.create_user(
+            "ada@example.com", "secret123", firstname="Ada", lastname="Obi",
+            role=Roles.CUSTOMER, is_active=True)
+        Wallet.objects.create(user=self.user, balance=0)
+        rice = Ingredient.objects.create(name="Rice", price=Decimal("2000"), unit="cup")
+        self.order = Order.objects.create(order_date=timezone.now(), user=self.user,
+                                          delivery_type="standard", total=Decimal("5000"),
+                                          status="pending")
+        self.items = [OrderItem.objects.create(order=self.order, ingredient=rice, quantity=1,
+                                               price=Decimal("2000"), status="offered")
+                      for _ in range(2)]
+        market = Market.objects.create(name="Mile 12", latitude=6.6, longitude=3.4)
+        for item in self.items:
+            OrderItemMarketAttempt.objects.create(order_item=item, market=market,
+                                                  status="offered")
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+    def _cancel(self):
+        return self.client.post(f"/api/jaram/orders/{self.order.id}/cancel")
+
+    def test_cancel_before_any_vendor_takes_it(self):
+        self.assertTrue(self.client.get(f"/api/jaram/orders/{self.order.id}")
+                        .json()["data"]["can_cancel"])
+        res = self._cancel()
+        self.assertEqual(res.status_code, 200, res.content)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "cancelled")
+        self.assertEqual(self.Wallet.objects.get(user=self.user).balance, Decimal("5000"))
+        self.assertFalse(self.Attempt.objects.filter(status="offered").exists())
+        self.assertEqual({i.status for i in self.order.items.all()}, {"cancelled"})
+
+    def test_refused_once_a_vendor_accepts_one_item(self):
+        # The order stays "pending" until EVERY item is taken.
+        self.items[0].status = "processing"
+        self.items[0].save(update_fields=["status"])
+        res = self._cancel()
+        self.assertEqual(res.status_code, 422, res.content)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "pending")
+
+
+class LastUnavailableItemTests(TestCase):
+    """The order's other items were auto-dropped; the one left is unavailable
+    and past its replace window. The customer must still have a way out."""
+
+    def setUp(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from rest_framework.test import APIClient
+        from apps.accounts.models import Roles, User
+        from apps.finance.models import Wallet
+        from apps.orders.models import Order, OrderItem
+        self.Wallet = Wallet
+        self.user = User.objects.create_user(
+            "ada@example.com", "secret123", firstname="Ada", lastname="Obi",
+            role=Roles.CUSTOMER, is_active=True)
+        Wallet.objects.create(user=self.user, balance=0)
+        self.rice = Ingredient.objects.create(name="Rice", price=Decimal("2000"), unit="cup")
+        self.beans = Ingredient.objects.create(name="Beans", price=Decimal("1500"), unit="cup")
+        self.order = Order.objects.create(order_date=timezone.now(), user=self.user,
+                                          delivery_type="standard", total=Decimal("4000"),
+                                          status="pending")
+        OrderItem.objects.create(order=self.order, ingredient=self.rice, quantity=1,
+                                 price=Decimal("2000"), status="cancelled")
+        self.item = OrderItem.objects.create(
+            order=self.order, ingredient=self.rice, quantity=1, price=Decimal("2000"),
+            amount=Decimal("2000"), status="unavailable",
+            replace_deadline=timezone.now() - timedelta(minutes=5))
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+    def test_forgo_last_item_cancels_and_refunds_order(self):
+        res = self.client.post(f"/api/jaram/orders/items/{self.item.id}/forgo")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "cancelled")
+        self.assertEqual(self.Wallet.objects.get(user=self.user).balance, Decimal("4000"))
+
+    def test_last_item_can_still_be_replaced_after_window(self):
+        from api.services import OrderService
+        item, _ = OrderService().replace_item(self.user, self.item.id, self.beans.id)
+        self.assertEqual(item.ingredient_id, self.beans.id)
+
+    def test_order_is_cancellable(self):
+        data = self.client.get(f"/api/jaram/orders/{self.order.id}").json()["data"]
+        self.assertTrue(data["can_cancel"])
+
+    def test_sweep_cancels_order_instead_of_skipping(self):
+        from django.core.management import call_command
+        call_command("drop_unreplaced_items", stdout=open("/dev/null", "w"))
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "cancelled")

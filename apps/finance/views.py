@@ -213,3 +213,20 @@ def delivery_fee(request):
     fee = resolve_delivery_fee(state_id, lga_id)
     return success("Delivery fee retrieved", {
         "delivery_fee": f"{fee:.2f}", "state_id": state_id, "lga_id": lga_id})
+
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def service_fee_tiers(request):
+    """The service fee bands, so the app quotes the same fee the order will
+    be charged (api.services.order.calculate_service_fee). A band applies
+    when min_amount < subtotal <= max_amount; max_amount null = no cap."""
+    from .models import ServiceFeeTier
+    tiers = ServiceFeeTier.objects.order_by("min_amount")
+    return success("Service fee tiers retrieved", [{
+        "min_amount": f"{t.min_amount:.2f}",
+        "max_amount": f"{t.max_amount:.2f}" if t.max_amount is not None else None,
+        "fee_type": t.fee_type,
+        "value": f"{t.value:.2f}",
+    } for t in tiers])

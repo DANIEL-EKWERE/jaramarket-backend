@@ -92,11 +92,18 @@ class OrderSerializer(serializers.ModelSerializer):
             "id", "reference", "order_date", "delivery_type", "shipping_fee",
             "service_charge", "vat", "total", "remarks", "meal_prep", "audio",
             "status", "address_id", "created_at", "items", "progress",
-            "scheduled_dispatch_at", "shopping_type",
+            "scheduled_dispatch_at", "shopping_type", "can_cancel",
             "delivery_code", "rider_name", "rider_phone",
         ]
         # Set from how the lines were priced at creation; never client-editable.
         read_only_fields = ["shopping_type"]
+
+    # Whether the customer may still cancel: no vendor has taken any item.
+    can_cancel = serializers.SerializerMethodField()
+
+    def get_can_cancel(self, obj):
+        from api.services import OrderService
+        return OrderService.can_cancel(obj)
 
     def get_audio(self, obj):
         return _full_image_url(obj.audio)

@@ -107,6 +107,8 @@ class OrderItemMarketAttempt(TimestampedModel):
         ("escalated_timeout", "escalated_timeout"),
         ("escalated_all_declined", "escalated_all_declined"),
         ("escalated_no_vendor", "escalated_no_vendor"),
+        # The customer cancelled before any vendor took the item.
+        ("withdrawn", "withdrawn"),
     ]
     order_item = models.ForeignKey(OrderItem, on_delete=models.CASCADE,
                                    db_column="order_item_id", related_name="market_attempts")

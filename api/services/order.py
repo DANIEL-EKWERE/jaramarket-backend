@@ -500,7 +500,11 @@ class OrderService:
         item = self._owned_item(user, item_id)
         if item.status != "unavailable":
             raise ValueError("Only an unavailable item can be replaced.")
-        if item.replace_deadline and timezone.now() > item.replace_deadline:
+        # The automatic sweep never drops an order's last item, so for that
+        # item the deadline closes nothing -- let the customer still replace
+        # it rather than leave them with no way forward.
+        if (item.replace_deadline and timezone.now() > item.replace_deadline
+                and not self._is_last_live_item(item)):
             raise ValueError(
                 f"The {replace_window_minutes()}-minute window to replace this "
                 f"item has passed — it is being removed and refunded instead.")
@@ -561,12 +565,28 @@ class OrderService:
         item.refresh_from_db()
         return item, difference
 
+    @staticmethod
+    def _is_last_live_item(item):
+        return not item.order.items.exclude(id=item.id).exclude(status="cancelled").exists()
+
     @transaction.atomic
     def forgo_item(self, user, item_id):
-        """Customer-initiated drop of an unavailable item."""
+        """Customer-initiated drop of an unavailable item.
+
+        Dropping the last item would leave an empty order, so in that case
+        the whole order is cancelled and fully refunded instead. Refusing
+        (as this used to) left the customer stuck: the item couldn't be
+        replaced after its window, couldn't be dropped, and the automatic
+        sweep skips last items -- nothing could ever close the order.
+        """
         item = self._owned_item(user, item_id)
         if item.status != "unavailable":
             raise ValueError("Only an unavailable item can be dropped.")
+        if self._is_last_live_item(item) and self.can_cancel(item.order):
+            refund = _d(item.order.total)
+            order = self.cancel_order(item.order)
+            item.refresh_from_db()
+            return item, refund, order
         return self.drop_item(item, automatic=False)
 
     @transaction.atomic
@@ -735,14 +755,47 @@ class OrderService:
         order_status_notification(order.user, order, "received")
         return order
 
+    @staticmethod
+    def can_cancel(order):
+        """A customer may cancel until any vendor takes any item.
+
+        The order's own status stays "pending" until EVERY item is accepted,
+        so it can't answer this on its own -- the items have to be checked.
+        """
+        if order.status != "pending":
+            return False
+        # "unavailable" items are waiting on the customer, not a vendor.
+        return not order.items.exclude(
+            status__in=("pending", "offered", "unavailable", "cancelled")) \
+            .exists() and not order.items.filter(vendor__isnull=False) \
+            .exclude(status="cancelled").exists()
+
     @transaction.atomic
     def cancel_order(self, order):
-        if order.status != "pending":
-            raise ValueError("You cannot cancel this order.")
+        # Lock the order and its items: decide() locks the item it accepts,
+        # so a vendor accepting at this same moment either lands first (and
+        # the check below refuses) or finds the item cancelled.
+        order = Order.objects.select_for_update().get(id=order.id)
+        list(order.items.select_for_update())
+        if not self.can_cancel(order):
+            raise ValueError(
+                "A vendor has already started on this order, so it can no "
+                "longer be cancelled.")
+
+        # Pull the live offers so no vendor can accept a cancelled item, and
+        # stop a deferred order from being dispatched later.
+        from apps.orders.models import OrderItemMarketAttempt
+        OrderItemMarketAttempt.objects.filter(
+            order_item__order=order, status="offered",
+        ).update(status="withdrawn", resolved_at=timezone.now())
+        order.items.exclude(status="cancelled").update(status="cancelled", market=None)
+
+        # order.total already excludes any item dropped and refunded earlier.
         TransactionLogService.credit(order.user_id, USER_TYPE, order.total, order.id,
                                      ORDER_TYPE, "NGN", f"Refund from Order #{order.reference}")
         order.status = "cancelled"
-        order.save(update_fields=["status"])
+        order.scheduled_dispatch_at = None
+        order.save(update_fields=["status", "scheduled_dispatch_at"])
         from ..notifications import (_order_label, order_status_notification,
                                      wallet_notification)
         from apps.finance.models import Wallet as _Wallet

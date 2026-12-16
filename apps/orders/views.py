@@ -100,7 +100,11 @@ def order_cancel(request, order):
     obj = _svc.get_order_by_id(request.user, order)
     if not obj:
         return error("Order not found", status=404)
-    return success("Order cancelled successfully", OrderSerializer(_svc.cancel_order(obj)).data)
+    try:
+        obj = _svc.cancel_order(obj)
+    except ValueError as e:
+        return error(str(e), status=422)
+    return success("Order cancelled successfully", OrderSerializer(obj).data)
 
 
 @api_view(["POST"])
@@ -160,7 +164,11 @@ def order_item_forgo(request, item_id):
         item, refund, order = _svc.forgo_item(request.user, item_id)
     except ValueError as e:
         return error(str(e), status=422)
-    return success(f"Item removed — ₦{refund:,.2f} refunded to your wallet.", {
+    message = (f"That was the last item, so your order was cancelled — "
+               f"₦{refund:,.2f} refunded to your wallet."
+               if order.status == "cancelled"
+               else f"Item removed — ₦{refund:,.2f} refunded to your wallet.")
+    return success(message, {
         "order": OrderSerializer(order).data,
         "refund": str(refund),
     })

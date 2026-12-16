@@ -49,9 +49,18 @@ class Command(BaseCommand):
                 self.stdout.write(f"  dropped {label} from #{ref} — refunded ₦{refund}")
                 dropped += 1
             except ValueError as exc:
-                # The commonest case: it was the last item left, so dropping it
-                # would empty the order. That's a cancellation decision, not
-                # ours to make -- leave it for the customer or an admin.
+                # The last item left: dropping it would empty the order. If no
+                # vendor holds anything, cancel and fully refund the order --
+                # leaving it was a dead end the customer couldn't get out of.
+                order = item.order
+                if (service._is_last_live_item(item)
+                        and service.can_cancel(order)):
+                    service.cancel_order(order)
+                    self.stdout.write(
+                        f"  cancelled #{ref}: {label} was its only item left — "
+                        f"refunded ₦{order.total}")
+                    dropped += 1
+                    continue
                 self.stdout.write(self.style.WARNING(
                     f"  skipped {label} from #{ref}: {exc}"))
                 skipped += 1

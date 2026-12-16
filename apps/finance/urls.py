@@ -11,6 +11,7 @@ urlpatterns = [
     path("wallets/fund", v.fund_wallet),
     path("banks", v.banks_index),
     path("delivery-fee", v.delivery_fee),
+    path("service-fee-tiers", v.service_fee_tiers),
     path("payments/initialize-transaction", v.fund_wallet),
     path("payments", v.payments_all),
     path("payments/<int:id>", v.payment_show),
