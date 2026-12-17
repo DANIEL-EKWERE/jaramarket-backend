@@ -24,7 +24,7 @@ class PaymentGateway:
     def initialize_transaction(self, email, amount_kobo, reference, metadata=None): ...
     def verify_transaction(self, reference): ...
     def create_transfer_recipient(self, account_number, bank_code, name): ...
-    def initiate_transfer(self, amount_kobo, recipient_code): ...
+    def initiate_transfer(self, amount_kobo, recipient_code, reference=None): ...
 
 
 class Paystack(PaymentGateway):
@@ -53,10 +53,14 @@ class Paystack(PaymentGateway):
             "bank_code": bank_code, "currency": "NGN"}, headers=self._h, timeout=30)
         return r.json().get("data", {}).get("recipient_code")
 
-    def initiate_transfer(self, amount_kobo, recipient_code):
+    def initiate_transfer(self, amount_kobo, recipient_code, reference=None):
+        """Paystack's whole reply ({status, message, data}). The caller needs
+        status/message to tell a refusal (nothing was sent) from an accepted
+        transfer, and passes its own reference so the webhook can find it."""
         return requests.post(f"{self.base}/transfer", json={
             "source": "balance", "amount": amount_kobo, "recipient": recipient_code,
-            "reference": self.gen_ref("TRF")}, headers=self._h, timeout=30).json().get("data", {})
+            "reference": reference or self.gen_ref("TRF")},
+            headers=self._h, timeout=30).json()
 
     def list_banks(self):
         return requests.get(f"{self.base}/bank?currency=NGN", headers=self._h, timeout=30).json().get("data", [])
@@ -98,6 +102,8 @@ class HandlePaystackWebhookService:
             return self._transfer_status(data, "success")
         if event == "transfer.failed":
             return self._transfer_status(data, "failed", refund=True)
+        if event == "transfer.reversed":
+            return self._transfer_status(data, "reversed", refund=True)
         if event == "charge.failed":
             return {"event": event, "handled": True, "note": "payment failed"}
         return {"event": event, "handled": False, "note": "unknown event"}
@@ -183,6 +189,10 @@ class HandlePaystackWebhookService:
         reference = data.get("reference")
         transfer = Transfer.objects.filter(reference=reference).first() if reference else None
         if transfer:
+            # Paystack can repeat a webhook, and a transfer refused up front is
+            # already refunded -- never put the money back twice.
+            if transfer.status in ("failed", "reversed"):
+                refund = False
             transfer.status = status
             if status == "failed":
                 transfer.failures = (transfer.failures or 0) + 1
