@@ -32,6 +32,18 @@ class Lga(TimestampedModel):
     name = models.CharField(max_length=255)
     state = models.ForeignKey(State, on_delete=models.CASCADE, db_column="state_id",
                               null=True, blank=True, related_name="lgas")
+    # Where this LGA is, so the catalogue's boundary allowance can measure
+    # from the place the order is GOING rather than from wherever the
+    # customer's phone happens to be. Without these the radius was measured
+    # from the handset, so someone standing in Uyo saw food for every LGA
+    # they picked -- they were always 0km from the Uyo market.
+    #
+    # Nullable: populated by `backfill_lga_coordinates`, and the radius
+    # falls back to the phone when an LGA has no point yet.
+    latitude = models.DecimalField(max_digits=10, decimal_places=7,
+                                   null=True, blank=True)
+    longitude = models.DecimalField(max_digits=10, decimal_places=7,
+                                    null=True, blank=True)
 
     class Meta:
         db_table = "lgas"

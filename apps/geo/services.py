@@ -147,6 +147,23 @@ def nearest_operating_market(latitude, longitude):
     return best, best_km
 
 
+def _origin_for_radius(lga_id, latitude, longitude, has_coords):
+    """Where to measure the boundary allowance from, and what that was.
+
+    The chosen LGA wins: it is where the order is going. The phone is a
+    fallback, used only when the LGA has no coordinates recorded or the
+    customer has not chosen one.
+    """
+    if lga_id:
+        from .models import Lga
+        lga = Lga.objects.filter(id=lga_id).first()
+        if lga and lga.latitude is not None and lga.longitude is not None:
+            return (lga.latitude, lga.longitude), "lga"
+    if has_coords:
+        return (latitude, longitude), "device"
+    return None, None
+
+
 def catalogue_access(state_id=None, lga_id=None, latitude=None, longitude=None):
     """Can this customer see the catalogue at all?
 
@@ -203,35 +220,33 @@ def catalogue_access(state_id=None, lga_id=None, latitude=None, longitude=None):
         return {"visible": True, "reason": "in_service_area", "message": None,
                 "radius_km": radius}
 
-    # Gate 3 -- the boundary allowance, which only coordinates can settle.
+    # Gate 3 -- the boundary allowance. A neighbouring LGA still qualifies
+    # when it is within the radius of one of our markets, because LGA
+    # borders are administrative and supply is not.
     #
-    # Deliberately NOT applied when the customer has named their LGA.
+    # Measured from the LGA THE CUSTOMER CHOSE, not from their handset.
+    # The coordinates the app sends are the phone's, so a customer standing
+    # in Uyo was 0km from the Uyo market no matter which delivery area they
+    # picked -- every LGA passed at any radius, which looked exactly like
+    # the radius setting being ignored.
     #
-    # The coordinates we get are the PHONE's, not the delivery address's.
-    # Someone standing in Uyo who picks Essien Udim as their delivery area
-    # is measured as 0km from the Uyo market, so the allowance waves them
-    # through however small the radius -- which looked exactly like the
-    # radius setting being ignored.
-    #
-    # An explicit LGA is a statement about where the order is GOING, and it
-    # beats a guess based on where the phone happens to be. The allowance
-    # still does its job for the case it was written for: a customer with
-    # no saved LGA at all, judged purely on position.
-    if lga_id:
-        return {"visible": False, "reason": "lga_not_served",
-                "message": _coming_soon_message(state_id, lga_id),
-                "radius_km": radius}
-
-    if has_coords:
-        market, km = nearest_operating_market(latitude, longitude)
+    # The phone is the fallback for an LGA we have no point for yet (run
+    # `backfill_lga_coordinates`), and for a customer who has named no LGA
+    # at all.
+    origin, measured_from = _origin_for_radius(lga_id, latitude, longitude,
+                                               has_coords)
+    if origin is not None:
+        market, km = nearest_operating_market(*origin)
         if market is not None and km is not None and km <= radius:
             return {"visible": True, "reason": "within_radius", "message": None,
                     "radius_km": radius, "nearest_market": market.name,
-                    "distance_km": round(km, 1)}
+                    "distance_km": round(km, 1),
+                    "measured_from": measured_from}
         return {"visible": False, "reason": "lga_not_served",
                 "message": _coming_soon_message(state_id, lga_id),
                 "radius_km": radius,
-                "distance_km": round(km, 1) if km is not None else None}
+                "distance_km": round(km, 1) if km is not None else None,
+                "measured_from": measured_from}
 
     # Operating state, non-operating LGA, no coordinates: this customer may
     # well be inside the radius, so "we're not there yet" would be wrong.

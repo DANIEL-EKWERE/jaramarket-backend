@@ -36,19 +36,43 @@ class VisibilityRadiusTests(TestCase):
         Setting.objects.update_or_create(
             key="catalogue_visibility_radius_km", defaults={"value": str(km)})
 
-    def test_a_named_lga_is_not_rescued_by_phone_coordinates(self):
-        """The reported bug.
+    def test_distance_is_measured_from_the_lga_not_the_handset(self):
+        """The bug: a customer standing in Uyo picked Oron as their
+        delivery area and was measured 0km from the Uyo market, so every
+        LGA passed at any radius.
 
-        The coordinates are the PHONE's, not the delivery address's. A
-        customer standing in Uyo who selects Oron as their delivery area
-        measured 0km from the Uyo market, so the boundary allowance waved
-        them through at any radius -- which looked like the radius setting
-        being ignored. Naming an LGA is a statement about where the order
-        is going, and it beats a guess from where the handset is.
+        Oron is ~43km from Uyo, so a 10km radius must refuse it however
+        close the phone is to the market.
         """
-        access = self._access_from_oron()
+        self.oron.latitude, self.oron.longitude = ORON
+        self.oron.save(update_fields=["latitude", "longitude"])
+        self._set_radius(10)
+        access = catalogue_access(state_id=self.state.id, lga_id=self.oron.id,
+                                  latitude=UYO[0], longitude=UYO[1])
         self.assertFalse(access["visible"])
-        self.assertEqual(access["reason"], "lga_not_served")
+        self.assertEqual(access["measured_from"], "lga")
+        self.assertGreater(access["distance_km"], 40)
+
+    def test_a_neighbour_inside_the_radius_is_served(self):
+        """The point of the allowance: Oron is 43km out, so a 100km radius
+        should show it food even though only Uyo is a service area."""
+        self.oron.latitude, self.oron.longitude = ORON
+        self.oron.save(update_fields=["latitude", "longitude"])
+        self._set_radius(100)
+        access = catalogue_access(state_id=self.state.id, lga_id=self.oron.id,
+                                  latitude=UYO[0], longitude=UYO[1])
+        self.assertTrue(access["visible"])
+        self.assertEqual(access["reason"], "within_radius")
+        self.assertEqual(access["measured_from"], "lga")
+
+    def test_an_lga_without_coordinates_falls_back_to_the_handset(self):
+        """Not a regression for LGAs the backfill has not reached."""
+        self.assertIsNone(self.oron.latitude)
+        self._set_radius(10)
+        access = catalogue_access(state_id=self.state.id, lga_id=self.oron.id,
+                                  latitude=UYO[0], longitude=UYO[1])
+        self.assertTrue(access["visible"])
+        self.assertEqual(access["measured_from"], "device")
 
     def test_the_allowance_still_works_with_no_lga_at_all(self):
         """What gate 3 was written for: a new install with GPS and no
@@ -59,7 +83,10 @@ class VisibilityRadiusTests(TestCase):
         self.assertEqual(access["reason"], "within_radius")
 
     def test_radius_zero_enforces_the_allowlist_strictly(self):
-        """The fix: Uyo and Eket only."""
+        """Radius 0 means no allowance at all: the listed LGAs and nothing
+        else, whatever the distances."""
+        self.oron.latitude, self.oron.longitude = ORON
+        self.oron.save(update_fields=["latitude", "longitude"])
         self._set_radius(0)
         access = self._access_from_oron()
         self.assertFalse(access["visible"])
