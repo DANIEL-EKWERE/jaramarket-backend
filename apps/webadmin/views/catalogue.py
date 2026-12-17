@@ -653,3 +653,37 @@ def advertisement_delete_view(request, id):
     ad.delete()
     messages.success(request, "Advertisement deleted.")
     return redirect("webadmin:advertisements_list")
+
+
+
+@perm_required("view_reports")
+def food_requests_view(request):
+    """Foods customers searched for, didn't find, and asked us to add --
+    ranked by how many different people asked."""
+    from django.core.paginator import Paginator
+    from django.db.models import Sum
+    from apps.catalogue.models import FoodRequest
+
+    if request.method == "POST":
+        row = FoodRequest.objects.filter(id=request.POST.get("id")).first()
+        status = request.POST.get("status")
+        if row and status in dict(FoodRequest.STATUS_CHOICES):
+            row.status = status
+            row.save(update_fields=["status"])
+            messages.success(request, f"{row.name} marked as {row.get_status_display()}.")
+        return redirect(request.get_full_path())
+
+    qs = FoodRequest.objects.order_by("-unique_users", "-request_count", "-last_requested_at")
+    if request.GET.get("status"):
+        qs = qs.filter(status=request.GET["status"])
+    if request.GET.get("search"):
+        qs = qs.filter(name__icontains=request.GET["search"])
+    page = Paginator(qs, request.GET.get("per_page", 25)).get_page(request.GET.get("page"))
+    totals = FoodRequest.objects.aggregate(people=Sum("unique_users"), asks=Sum("request_count"))
+    return render(request, "webadmin/catalogue/food_requests.html", {
+        "page": page,
+        "foods": FoodRequest.objects.count(),
+        "total_people": totals["people"] or 0,
+        "total_requests": totals["asks"] or 0,
+        "status_choices": FoodRequest.STATUS_CHOICES,
+    })

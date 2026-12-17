@@ -7,6 +7,7 @@ urlpatterns = [
     path("fetch/categories-limit-products", v.categories_limit_products),
     path("fetch/ingredients", v.fetch_ingredients),
     path("fetch/product", v.fetch_product),
+    path("food-requests", v.food_request),
     path("fetch/uom", v.fetch_uom),
     path("fetch/product/<int:id>", v.get_product_by_id),
     path("advertisements", v.fetch_adverts),

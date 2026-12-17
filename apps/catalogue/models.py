@@ -287,3 +287,41 @@ class IngredientMarketSuspension(TimestampedModel):
 
     def __str__(self):
         return f"{self.ingredient} suspended at {self.market}"
+
+
+
+class FoodRequest(TimestampedModel):
+    """A food customers searched for and couldn't find, and asked us to add.
+
+    One row per food (matched on a normalised name), counting requests and
+    distinct people separately -- like the expansion watchlist, so one
+    persistent customer can't look like a crowd.
+    """
+    NEW, PLANNED, ADDED, DECLINED = "new", "planned", "added", "declined"
+    STATUS_CHOICES = [(NEW, "New"), (PLANNED, "Planned"), (ADDED, "Added"),
+                      (DECLINED, "Declined")]
+
+    name = models.CharField(max_length=120)
+    normalized_name = models.CharField(max_length=120, unique=True)
+    request_count = models.PositiveIntegerField(default=0)
+    unique_users = models.PositiveIntegerField(default=0)
+    last_requested_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=NEW)
+
+    class Meta:
+        db_table = "food_requests"
+        ordering = ["-unique_users", "-request_count"]
+
+    def __str__(self):
+        return f"{self.name} ({self.unique_users} people)"
+
+
+class FoodRequestUser(TimestampedModel):
+    """Who asked, so the people count is real."""
+    food_request = models.ForeignKey(FoodRequest, on_delete=models.CASCADE,
+                                     db_column="food_request_id", related_name="requesters")
+    user = models.ForeignKey("accounts.User", on_delete=models.CASCADE, db_column="user_id")
+
+    class Meta:
+        db_table = "food_request_users"
+        unique_together = (("food_request", "user"),)

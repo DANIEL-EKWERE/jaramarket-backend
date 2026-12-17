@@ -14,17 +14,88 @@ from apps.geo.services import enforcement_enabled, visibility_radius_km
 from ..decorators import perm_required
 
 
+def _coverage_rows(radius):
+    """Every LGA that a service area's state contains, by distance to the
+    nearest operating market.
+
+    The radius is one number covering every neighbour at once, so choosing
+    it blind means either promising somewhere you cannot reach or turning
+    away somewhere you can. Showing the distances turns it into a decision
+    rather than a guess.
+
+    Measured exactly as catalogue_access measures it -- market to LGA --
+    so this table and the live verdict cannot disagree.
+    """
+    from apps.geo.services import _haversine_km, is_serviced
+    from apps.vendors.models import Market
+
+    markets = [m for m in (Market.objects.filter(is_active=True)
+                           .select_related("state", "lga"))
+               if m.latitude is not None and m.longitude is not None
+               and is_serviced(m.state_id, m.lga_id)]
+    if not markets:
+        return [], [], 0
+
+    # Only states we already operate in: the rest are refused at gate 1 and
+    # their distances are irrelevant.
+    operating_states = set(
+        ServiceArea.objects.filter(is_active=True)
+        .values_list("state_id", flat=True))
+    listed = set(ServiceArea.objects.filter(is_active=True)
+                 .exclude(lga__isnull=True).values_list("lga_id", flat=True))
+    statewide = set(ServiceArea.objects.filter(is_active=True,
+                                               lga__isnull=True)
+                    .values_list("state_id", flat=True))
+
+    rows, missing = [], 0
+    for lga in (Lga.objects.filter(state_id__in=operating_states)
+                .select_related("state")):
+        if lga.latitude is None or lga.longitude is None:
+            missing += 1
+            continue
+        best, best_km = None, None
+        for market in markets:
+            km = _haversine_km(lga.latitude, lga.longitude,
+                               market.latitude, market.longitude)
+            if best_km is None or km < best_km:
+                best, best_km = market, km
+        in_area = lga.id in listed or lga.state_id in statewide
+        rows.append({
+            "lga": lga, "km": round(best_km, 1), "market": best,
+            "in_area": in_area,
+            "served": in_area or best_km <= radius,
+        })
+    rows.sort(key=lambda r: r["km"])
+
+    # What each candidate radius would reach, so the number can be chosen
+    # against real coverage rather than tried blind.
+    options = []
+    for trial in (10, 20, 30, 40, 50, 75, 100):
+        options.append({
+            "km": trial,
+            "count": sum(1 for r in rows
+                         if r["in_area"] or r["km"] <= trial),
+            "current": abs(trial - radius) < 0.5,
+        })
+    return rows, options, missing
+
+
 @perm_required("manage_settings")
 def service_areas_view(request):
     areas = (ServiceArea.objects.select_related("state", "lga")
              .order_by("state__name", "lga__name"))
+    radius = visibility_radius_km()
+    coverage, radius_options, missing_coords = _coverage_rows(radius)
     return render(request, "webadmin/geo/service_areas.html", {
         "areas": areas,
         "enforced": enforcement_enabled(),
         "states": State.objects.order_by("name"),
         "lgas": Lga.objects.select_related("state").order_by("state__name", "name"),
         "watchlist_count": ExpansionRequest.objects.count(),
-        "radius_km": visibility_radius_km(),
+        "radius_km": radius,
+        "coverage": coverage,
+        "radius_options": radius_options,
+        "missing_coords": missing_coords,
     })
 
 

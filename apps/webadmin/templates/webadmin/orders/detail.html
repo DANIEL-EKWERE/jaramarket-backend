@@ -49,7 +49,9 @@
                     <dd class="text-right"><span class="badge-warning">Paused &#8212; resumes {{ order.scheduled_dispatch_at }}</span></dd>
                 </div>
                 {% endif %}
-                {% if order.remarks %}<div class="flex justify-between"><dt class="text-slate-400">Remarks</dt><dd class="text-slate-800">{{ order.remarks }}</dd></div>{% endif %}
+                <div class="flex justify-between gap-4"><dt class="text-slate-400 shrink-0">Special instructions</dt>
+                {% if order.remarks and order.remarks|lower != "this is a sample order" %}<dd class="text-slate-800 text-right">{{ order.remarks }}</dd>
+                {% else %}<dd class="text-slate-400 italic text-right">None provided by the customer</dd>{% endif %}</div>
                 {% if order.audio %}
                 <div class="flex items-center justify-between">
                     <dt class="text-slate-400">Voice Note</dt>

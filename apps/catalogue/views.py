@@ -402,3 +402,39 @@ def foods_update(request, id):
         _apply_ingredients(product, request.data["ingredients"])
 
     return success("Food updated successfully", ProductSerializer(product).data)
+
+
+
+def record_food_request(user, name):
+    """Count a request for a food we don't list. Returns the FoodRequest."""
+    import re
+    from django.db.models import F
+    from django.utils import timezone
+    from .models import FoodRequest, FoodRequestUser
+
+    display = re.sub(r"\s+", " ", (name or "")).strip()[:120]
+    normalized = display.lower()
+    row, _ = FoodRequest.objects.get_or_create(
+        normalized_name=normalized, defaults={"name": display})
+    FoodRequest.objects.filter(pk=row.pk).update(
+        request_count=F("request_count") + 1, last_requested_at=timezone.now())
+    if user is not None and getattr(user, "is_authenticated", False):
+        _, new_person = FoodRequestUser.objects.get_or_create(food_request=row, user=user)
+        if new_person:
+            FoodRequest.objects.filter(pk=row.pk).update(unique_users=F("unique_users") + 1)
+    row.refresh_from_db()
+    return row
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def food_request(request):
+    """A customer asks us to add a food their search couldn't find."""
+    name = (request.data.get("name") or "").strip()
+    if len(name) < 2:
+        return error("Please enter the name of the food.", status=422)
+    if len(name) > 120:
+        return error("That name is too long.", status=422)
+    record_food_request(request.user, name)
+    return success("Thanks! We've noted your request and will look into adding it.",
+                   status=201)

@@ -173,6 +173,16 @@ class OrderService:
             yield link, unit_price, recipe_quantity * ordered_quantity
 
     @staticmethod
+    def _clean_remarks(raw):
+        """The customer's note, or None. Older apps sent the placeholder
+        "This is a sample order" when the customer wrote nothing, and vendors
+        then read it as an instruction."""
+        note = (raw or "").strip()
+        if not note or note.lower() == "this is a sample order":
+            return None
+        return note
+
+    @staticmethod
     def _is_corporate(pd):
         return str(pd.get("shopping_type") or "").lower() == "corporate"
 
@@ -363,7 +373,8 @@ class OrderService:
             shipping_fee=shipping_fee,
             service_charge=service_charge,
             vat=vat, total=total,
-            remarks=data.get("remarks"), meal_prep=data.get("meal_prep"),
+            remarks=self._clean_remarks(data.get("remarks")),
+            meal_prep=data.get("meal_prep"),
             audio=audio_url,
             # Derived from the products, not the client's top-level flag, so
             # it always matches how the lines were actually priced.
@@ -812,7 +823,7 @@ class OrderService:
 
     # ── Vendor ──
     def available_orders(self, vendor):
-        qs = OrderItem.objects.select_related("ingredient", "product", "order__user")
+        qs = OrderItem.objects.select_related("ingredient", "product", "order__user", "market")
         if vendor.role == Roles.ADMIN:
             return qs.filter(status__in=["pending", "offered"]).order_by("-created_at")
         # Only items currently offered to this vendor's market, where this
@@ -824,7 +835,7 @@ class OrderService:
         return qs.order_by("-created_at")
 
     def my_orders(self, vendor):
-        qs = OrderItem.objects.select_related("ingredient", "product", "order__user")
+        qs = OrderItem.objects.select_related("ingredient", "product", "order__user", "market")
         if vendor.role == Roles.ADMIN:
             qs = qs.filter(vendor__isnull=False)
         else:

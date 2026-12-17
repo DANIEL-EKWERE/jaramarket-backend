@@ -84,6 +84,7 @@ urlpatterns = [
     path("service-areas/<int:id>/delete", geography.service_area_delete_view, name="service_area_delete"),
     path("service-areas/radius", geography.visibility_radius_view, name="visibility_radius"),
     path("expansion-watchlist", geography.expansion_watchlist_view, name="expansion_watchlist"),
+    path("food-requests", catalogue.food_requests_view, name="food_requests"),
 
     # Catalogue: categories
     path("categories", catalogue.categories_list_view, name="categories_list"),

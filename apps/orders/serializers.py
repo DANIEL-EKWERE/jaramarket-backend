@@ -19,6 +19,8 @@ class VendorOrderItemSerializer(serializers.ModelSerializer):
     # The shopper needs the buyer's own instructions, not just the line item.
     order_remarks = serializers.CharField(source="order.remarks", read_only=True, default=None)
     order_audio = serializers.SerializerMethodField()
+    # The market the item was offered at -- the vendor drops it at our store there.
+    market_name = serializers.CharField(source="market.name", read_only=True, default=None)
 
     class Meta:
         model = OrderItem
@@ -26,7 +28,10 @@ class VendorOrderItemSerializer(serializers.ModelSerializer):
             "id", "status", "quantity", "price", "unit", "amount", "vendor_amount",
             "commision", "ingredient_id", "ingredient_name", "product_id", "product_name",
             "order_reference", "customer_name", "image_url", "vendor_id", "vendor_at", "created_at",
-            "order_remarks", "order_audio", "shopping_type",
+            "order_remarks", "order_audio", "shopping_type", "market_name",
+            # With vendor_at, lets the app resume the delivery timer where it
+            # really is after the vendor leaves the job screen or the app dies.
+            "delivery_deadline",
         ]
 
     def get_order_audio(self, obj):

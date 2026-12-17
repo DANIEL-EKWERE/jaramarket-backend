@@ -99,6 +99,7 @@
                 <div><label>First Order Bonus (%)</label><input type="number" step="0.01" name="first_order_bonus" value="{{ s.first_order_bonus|default:0 }}"></div>
                 <div><label>Repeat Order Bonus (%)</label><input type="number" step="0.01" name="repeat_order_bonus" value="{{ s.repeat_order_bonus|default:0 }}"></div>
             </div>
+            <p class="text-xs text-slate-500">Referral rewards: when a referred customer orders, their referrer earns this percentage of the platform's commission on each item &mdash; the first-order rate on their first order, the repeat rate after. It is credited to the referrer's wallet when admin approves the order. Set to 0 to pause referral rewards.</p>
         </div>
 
         <div class="flex gap-2">

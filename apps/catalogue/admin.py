@@ -54,3 +54,14 @@ class IngredientAdmin(admin.ModelAdmin):
 admin.site.register(CategoryType)
 admin.site.register(Category)
 admin.site.register(Uom)
+
+
+
+from .models import FoodRequest  # noqa: E402
+
+
+@admin.register(FoodRequest)
+class FoodRequestAdmin(admin.ModelAdmin):
+    list_display = ["name", "unique_users", "request_count", "status", "last_requested_at"]
+    list_filter = ["status"]
+    search_fields = ["name"]

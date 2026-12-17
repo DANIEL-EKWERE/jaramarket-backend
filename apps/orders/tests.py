@@ -237,3 +237,160 @@ class LastUnavailableItemTests(TestCase):
         call_command("drop_unreplaced_items", stdout=open("/dev/null", "w"))
         self.order.refresh_from_db()
         self.assertEqual(self.order.status, "cancelled")
+
+
+class FoodRequestTests(TestCase):
+    def setUp(self):
+        from rest_framework.test import APIClient
+        from apps.accounts.models import Roles, User
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            "ada@example.com", "secret123", firstname="Ada", lastname="Obi",
+            role=Roles.CUSTOMER, is_active=True)
+
+    def _ask(self, name):
+        return self.client.post("/api/jaram/food-requests", {"name": name}, format="json")
+
+    def test_counts_requests_and_people_separately(self):
+        from apps.catalogue.models import FoodRequest
+        self.client.force_authenticate(self.user)
+        self.assertEqual(self._ask("Banga Soup").status_code, 201)
+        self._ask("  banga   soup ")  # same food, same person
+        row = FoodRequest.objects.get()
+        self.assertEqual((row.request_count, row.unique_users), (2, 1))
+
+    def test_guest_can_request(self):
+        self.assertEqual(self._ask("Ofada Rice").status_code, 201)
+
+    def test_rejects_empty_name(self):
+        self.assertEqual(self._ask(" ").status_code, 422)
+
+
+class ReferralEndToEndTests(TestCase):
+    """Sign up with a friend's code -> order -> admin approval -> the friend
+    is credited and sees it in their earnings."""
+
+    def test_full_referral_flow(self):
+        from unittest.mock import patch
+        from rest_framework.test import APIClient
+        from apps.accounts.models import Roles, User
+        from apps.customers.models import Address
+        from apps.finance.models import Commission, Wallet
+        from apps.support.models import Setting
+        from api.services import OrderService
+
+        Setting.objects.update_or_create(key="first_order_bonus", defaults={"value": "10"})
+        Setting.objects.update_or_create(key="minimum_order_amount", defaults={"value": "1000"})
+        Commission.objects.all().delete()
+        Commission.objects.create(min_amount=0, max_amount=None, percentage=10)
+
+        inviter = User.objects.create_user(
+            "ada@example.com", "secret123", firstname="Ada", lastname="Obi",
+            role=Roles.CUSTOMER, is_active=True, referral_code="ADAREF01")
+        Wallet.objects.create(user=inviter, balance=0)
+
+        # 1. Friend signs up through the real endpoint with Ada's code.
+        with patch("api.services.auth.UserRegistrationService.send_otp"):
+            res = APIClient().post("/api/jaram/register", {
+                "firstname": "Eve", "lastname": "X", "email": "eve@example.com",
+                "password": "secret123", "role": Roles.CUSTOMER,
+                "referral_code": "ADAREF01"}, format="json")
+        self.assertIn(res.status_code, (200, 201), res.content)
+        friend = User.objects.get(email="eve@example.com")
+        self.assertEqual(friend.referrer_id, inviter.id)
+        friend.is_active = True
+        friend.save(update_fields=["is_active"])
+        Wallet.objects.filter(user=friend).update(balance=100000)
+
+        # 2. Friend orders (₦20,000 of rice).
+        rice = Ingredient.objects.create(name="Rice", price=Decimal("2000"), unit="cup")
+        address = Address.objects.create(user=friend, latitude=6.5, longitude=3.3)
+        with patch("apps.geo.services.is_serviced", return_value=True):
+            order = OrderService().create_order(friend, {
+                "address_id": address.id,
+                "ingredients": [{"ingredient_id": rice.id, "quantity": 10, "price": 2000}],
+            })
+        line = order.items.get()
+        # commission 10% of 20,000 = 2,000; first-order bonus 10% of that = 200
+        self.assertEqual(line.referral_user_id, inviter.id)
+        self.assertEqual(line.referral, Decimal("200.00"))
+
+        client = APIClient()
+        client.force_authenticate(inviter)
+        pending = client.get("/api/jaram/referral-earnings").json()["data"]
+        self.assertEqual(pending["pending"], "200.00")
+
+        # 3. Admin approves -> Ada is paid.
+        admin = User.objects.create_user("boss@example.com", "secret123",
+                                         firstname="B", lastname="O",
+                                         role=Roles.ADMIN, is_active=True)
+        OrderService().mark_completed(admin, order.id)
+        self.assertEqual(Wallet.objects.get(user=inviter).balance, Decimal("200.00"))
+
+        # 4. Ada's earnings show it, and her friend list credits Eve.
+        earned = client.get("/api/jaram/referral-earnings").json()["data"]
+        self.assertEqual((earned["total_earned"], earned["pending"],
+                          earned["referrals_count"]), ("200.00", "0.00", 1))
+        friends = client.get("/api/jaram/my-referrals").json()["data"]
+        self.assertEqual(friends[0]["earned"], "200.00")
+
+
+class VendorOrderMarketNameTests(TestCase):
+    """The vendor app shows the drop-off as our store at the item's market."""
+
+    def test_market_name_is_sent_and_null_without_a_market(self):
+        from django.utils import timezone
+        from apps.accounts.models import Roles, User
+        from apps.orders.models import Order, OrderItem
+        from apps.orders.serializers import VendorOrderItemSerializer
+        from apps.vendors.models import Market
+
+        buyer = User.objects.create_user("b@example.com", "secret123", firstname="B",
+                                         lastname="C", role=Roles.CUSTOMER, is_active=True)
+        order = Order.objects.create(user=buyer, order_date=timezone.now(),
+                                     delivery_type="delivery", total=1000)
+        market = Market.objects.create(name="Itam", latitude=5.0, longitude=7.9)
+        with_market = OrderItem.objects.create(order=order, market=market, quantity=1, price=500)
+        without = OrderItem.objects.create(order=order, quantity=1, price=500)
+
+        self.assertEqual(VendorOrderItemSerializer(with_market).data["market_name"], "Itam")
+        self.assertIsNone(VendorOrderItemSerializer(without).data["market_name"])
+
+
+class VendorOrderDeadlineTests(TestCase):
+    """The vendor app resumes its delivery timer from these two fields."""
+
+    def test_accepting_sends_back_the_window(self):
+        from django.utils import timezone
+        from api.services._base import issue_tokens
+        from apps.accounts.models import Roles, User
+        from apps.orders.models import (MarketOfferResponse, Order, OrderItem,
+                                        OrderItemMarketAttempt)
+        from apps.vendors.models import Market
+        from rest_framework.test import APIClient
+
+        buyer = User.objects.create_user("b@example.com", "secret123", firstname="B",
+                                         lastname="C", role=Roles.CUSTOMER, is_active=True)
+        vendor = User.objects.create_user("v@example.com", "secret123", firstname="V",
+                                          lastname="D", role=Roles.VENDOR, is_active=True)
+        order = Order.objects.create(user=buyer, order_date=timezone.now(),
+                                     delivery_type="delivery", total=1000)
+        market = Market.objects.create(name="Itam", latitude=5.0, longitude=7.9)
+        item = OrderItem.objects.create(order=order, market=market, quantity=1,
+                                        price=500, status="offered")
+        attempt = OrderItemMarketAttempt.objects.create(order_item=item, market=market,
+                                                        status="offered")
+        MarketOfferResponse.objects.create(attempt=attempt, vendor=vendor)
+
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_tokens(vendor)['access_token']}")
+        with self.settings(FCM_ENABLED=False):
+            res = client.post(f"/api/jaram/vendor/orders/item/{item.id}/decision",
+                              {"status": "accepted"}, format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+        data = res.json()["data"]
+        self.assertIsNotNone(data["vendor_at"])
+        self.assertIsNotNone(data["delivery_deadline"])
+
+        listed = client.get("/api/jaram/vendor/orders/accepted").json()["data"]["data"]
+        self.assertEqual(listed[0]["delivery_deadline"], data["delivery_deadline"])
