@@ -56,3 +56,13 @@ def _setting(key, default=None):
 
 def _d(value):
     return Decimal(str(value or 0))
+
+
+def naira(amount):
+    """Money as a person writes it: naira1,000.00, never naira1000.0.
+
+    Decimal and float both render badly straight into an f-string -- a
+    withdrawal of 5000 reached the vendor's phone as "Withdrawal of
+    naira5000.0". Every naira figure shown to a user goes through here.
+    """
+    return "\u20a6{:,.2f}".format(_d(amount))

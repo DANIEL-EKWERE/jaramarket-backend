@@ -350,11 +350,25 @@ def wallet_notification(user, tx_type, amount, balance, reference, comment):
     return result
 
 
+# A gateway status is a word for our logs, not for a vendor's lock screen.
+# "Payment of ₦5000.0 is otp." was a real notification sent to a real
+# vendor, and it told them nothing they could act on.
+_WITHDRAWAL_PHRASE = {
+    "success": "has been sent to your bank account",
+    "failed": "could not be completed, so the money is back in your wallet",
+    "reversed": "was reversed, so the money is back in your wallet",
+    "pending": "is being processed",
+    "otp": "is being processed",
+}
+
+
 def payment_notification(user, amount, status, reference):
     from .email_templates import transfer_success_email, transfer_failed_email
-    msg = f"Payment of ₦{amount} is {status}."
+    from .services._base import naira
+    phrase = _WITHDRAWAL_PHRASE.get(str(status).lower(), "is being processed")
+    msg = f"Your withdrawal of {naira(amount)} {phrase}."
     result = notify(user, "PaymentNotification", {
-        "type": "payment", "title": "Payment Update",
+        "type": "payment", "title": "Withdrawal Update",
         "message": msg, "reference": reference, "status": status,
     }, channels=("database", "fcm"))
     name = user.firstname or user.email

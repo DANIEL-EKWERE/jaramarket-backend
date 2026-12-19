@@ -1,14 +1,30 @@
 """Wallet service."""
+import logging
+
 import requests
 from django.db import transaction
 
 from apps.finance.models import Transfer, TransactionLog, Wallet
-from ._base import USER_TYPE, _d
+from ._base import USER_TYPE, _d, naira
 from .order import TransactionLogService
 from .payment import PaymentGateway
 
+logger = logging.getLogger(__name__)
+
 NOT_REACHED_MESSAGE = ("We couldn't reach the payment provider. No money was taken "
                        "-- please try again in a moment.")
+
+# Paystack's own word for a transfer it is holding until someone types a
+# code it sent to the BUSINESS owner (Transfers OTP, under Settings >
+# Preferences). Nothing in the vendor app can supply that code, so such a
+# transfer sits forever -- with the wallet already debited and no money
+# ever reaching the bank. Treated as not sent.
+OTP_HELD = "otp"
+# Accepted and on its way: the transfer webhook settles these.
+IN_FLIGHT = ("success", "pending", "received", "queued", "processing")
+OTP_MESSAGE = ("Withdrawals are temporarily unavailable while our payout "
+               "account is being verified. No money was taken -- please "
+               "try again later or contact support.")
 
 
 class WalletService:
@@ -99,21 +115,41 @@ class WalletService:
                              "The transfer was declined. No money was taken.")
 
         data = reply.get("data") or {}
-        transfer.status = data.get("status") or "pending"
+        status = str(data.get("status") or "pending").lower()
+
+        # Paystack said yes, but not every yes means the money moved.
+        if status == OTP_HELD:
+            self._refund_unsent(transfer, user, amount)
+            logger.error(
+                "Transfer %s came back as 'otp': Transfers OTP is switched on "
+                "for this Paystack account, so no vendor withdrawal can ever "
+                "complete. Turn it off under Settings > Preferences.",
+                reference)
+            raise ValueError(OTP_MESSAGE)
+        if status not in IN_FLIGHT:
+            self._refund_unsent(transfer, user, amount)
+            raise ValueError(reply.get("message") or
+                             "The transfer was declined. No money was taken.")
+
+        transfer.status = status
         transfer.save(update_fields=["status"])
 
-        from ..notifications import wallet_notification, payment_notification
+        # One notification, not two. This used to send a wallet debit AND a
+        # payment update for the same withdrawal, the second one reading
+        # "Payment of ₦5000.0 is otp." The webhook sends the next word on
+        # it -- sent, or failed and refunded -- so there is nothing more to
+        # say here.
+        from ..notifications import wallet_notification, send_email
         from ..email_templates import transfer_initiated_email
-        from ..notifications import send_email
         wallet = Wallet.objects.filter(user=user).order_by("id").first()
         wallet_notification(user, "debit", amount,
-                            wallet.balance if wallet else 0,
-                            reference, f"Withdrawal of ₦{amount}")
+                            wallet.balance if wallet else 0, reference,
+                            f"Withdrawal of {naira(amount)} is being processed.")
         html = transfer_initiated_email(user.firstname or user.email, amount,
                                         user.bank_name, account_number)
         send_email(user.email, "Withdrawal Initiated",
-                   f"Your withdrawal of ₦{amount} is being processed.", html=html)
-        payment_notification(user, amount, transfer.status, reference)
+                   f"Your withdrawal of {naira(amount)} is being processed.",
+                   html=html)
         return {**data, "reference": reference, "status": transfer.status}
 
     @staticmethod

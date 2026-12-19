@@ -122,3 +122,124 @@ class WithdrawalTests(TestCase):
         ref = Transfer.objects.get().reference
         HandlePaystackWebhookService().handle({"event": "transfer.reversed", "data": {"reference": ref}})
         self.assertEqual(self.balance(), 5000)
+
+
+OTP_TRANSFER = {"status": True, "message": "Transfer requires OTP to continue",
+                "data": {"status": "otp", "transfer_code": "TRF_otp"}}
+
+
+class TransferHeldForOtpTests(WithdrawalTests):
+    """Paystack answers a transfer with status "otp" when Transfers OTP is
+    switched on for the business: it is holding the money until someone
+    types a code it sent to the account owner. The vendor app cannot
+    supply that code, so the transfer never completes.
+
+    This used to report success. The vendor got two push notifications --
+    the second reading "Payment of NGN5000.0 is otp." -- while their wallet
+    stayed debited for a transfer that would sit unpaid forever.
+    """
+
+    def _withdraw(self):
+        with patch("api.notifications.send_email"):
+            return self.withdraw(recipient=OK_RECIPIENT, transfer=OTP_TRANSFER)
+
+    def test_the_money_goes_back_to_the_wallet(self):
+        self._withdraw()
+        self.assertEqual(self.balance(), 5000)
+
+    def test_it_is_reported_as_a_failure_not_a_success(self):
+        res = self._withdraw()
+        self.assertEqual(res.status_code, 422, res.content)
+
+    def test_the_vendor_is_told_no_money_was_taken(self):
+        res = self._withdraw()
+        self.assertIn("No money was taken", res.json()["message"])
+
+    def test_the_vendor_is_not_shown_the_word_otp(self):
+        res = self._withdraw()
+        self.assertNotIn("otp", res.json()["message"].lower())
+
+    def test_the_transfer_is_marked_failed(self):
+        self._withdraw()
+        self.assertEqual(Transfer.objects.get().status, "failed")
+
+    def test_nothing_claims_the_withdrawal_is_on_its_way(self):
+        sent = []
+        with patch("api.notifications.notify",
+                   side_effect=lambda u, t, p, **k: sent.append(p)), \
+             patch("api.notifications.send_email"):
+            self.withdraw(recipient=OK_RECIPIENT, transfer=OTP_TRANSFER)
+        for payload in sent:
+            self.assertNotIn("being processed", payload.get("message", ""))
+
+
+class OneNotificationPerWithdrawalTests(WithdrawalTests):
+    """A single withdrawal sent two pushes: a wallet debit and a payment
+    update. The webhook already says what happened next, so the second was
+    both duplicate and, at this point, not yet true."""
+
+    def _pushes(self, transfer):
+        sent = []
+        with patch("api.notifications.notify",
+                   side_effect=lambda u, t, p, **k: sent.append(p)), \
+             patch("api.notifications.send_email"):
+            self.withdraw(recipient=OK_RECIPIENT, transfer=transfer)
+        return sent
+
+    def test_an_accepted_withdrawal_sends_exactly_one(self):
+        self.assertEqual(len(self._pushes(OK_TRANSFER)), 1)
+
+    def test_that_one_says_the_withdrawal_is_being_processed(self):
+        push = self._pushes(OK_TRANSFER)[0]
+        self.assertIn("being processed", push["message"])
+
+    def test_the_amount_is_written_the_way_money_is_written(self):
+        """NGN5000.0 is not a sum of money anyone writes down."""
+        push = self._pushes(OK_TRANSFER)[0]
+        self.assertIn("₦1,000.00", push["message"])
+        self.assertNotIn("1000.0 ", push["message"])
+
+    def test_a_held_withdrawal_sends_none(self):
+        self.assertEqual(self._pushes(OTP_TRANSFER), [])
+
+
+class WithdrawalWordingTests(TestCase):
+    """What the webhook later says about the transfer."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            "w@example.com", "secret123", firstname="W", lastname="D",
+            role=Roles.VENDOR, is_active=True)
+        Wallet.objects.create(user=self.user, balance=0)
+
+    def _message(self, status):
+        from api.notifications import payment_notification
+        sent = []
+        with patch("api.notifications.notify",
+                   side_effect=lambda u, t, p, **k: sent.append(p)), \
+             patch("api.notifications.send_email"):
+            payment_notification(self.user, 5000, status, "TRF-1")
+        return sent[0]["message"]
+
+    def test_success_says_the_money_was_sent(self):
+        self.assertEqual(
+            self._message("success"),
+            "Your withdrawal of ₦5,000.00 has been sent to your bank "
+            "account.")
+
+    def test_failure_says_where_the_money_is(self):
+        self.assertIn("back in your wallet", self._message("failed"))
+
+    def test_an_unknown_gateway_word_never_reaches_the_vendor(self):
+        msg = self._message("some_new_paystack_status")
+        self.assertNotIn("some_new_paystack_status", msg)
+        self.assertIn("being processed", msg)
+
+    def test_the_title_names_a_withdrawal_not_a_payment(self):
+        from api.notifications import payment_notification
+        sent = []
+        with patch("api.notifications.notify",
+                   side_effect=lambda u, t, p, **k: sent.append(p)), \
+             patch("api.notifications.send_email"):
+            payment_notification(self.user, 5000, "success", "TRF-1")
+        self.assertEqual(sent[0]["title"], "Withdrawal Update")

@@ -362,9 +362,18 @@ def pin_set(request):
 
 @api_view(["POST"])
 def pin_verify(request):
+    """Check a transaction PIN.
+
+    Having no PIN and typing the wrong one are different problems with
+    different fixes, so they get different messages: "Invalid PIN" sent
+    someone who had never set one looking for a PIN they did not have.
+    """
     pin = request.data.get("pin")
-    if not request.user.pin or not check_password(pin, request.user.pin):
-        return error("Invalid PIN.", status=422)
+    if not request.user.pin:
+        return error("You haven't set a transaction PIN yet. Set one under "
+                     "Profile, then try again.", status=422)
+    if not pin or not check_password(str(pin), request.user.pin):
+        return error("Incorrect PIN. Please try again.", status=422)
     return success("PIN verified successfully.")
 
 
