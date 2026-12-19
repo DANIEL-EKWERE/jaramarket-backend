@@ -32,7 +32,12 @@ class UserRegistrationService:
             referrer.referral_count = (referrer.referral_count or 0) + 1
             referrer.save(update_fields=["referral_count"])
         Wallet.objects.get_or_create(user=user, defaults={"balance": 0})
-        self.send_otp(user.email, user=user)
+        # Whether the code actually went anywhere. send_email swallows its
+        # own failures, so without this a dead mailer is indistinguishable
+        # from a working one and the caller cheerfully reports "check your
+        # email" over a code that was never sent -- leaving an account
+        # that can never be activated. Transient attribute, not a column.
+        _, user.otp_delivered = self.send_otp(user.email, user=user)
         return user
 
     def _generate_referral_code(self):

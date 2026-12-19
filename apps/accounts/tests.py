@@ -186,7 +186,9 @@ class SelfAssignedRoleTests(TestCase):
         self.client = APIClient()
 
     def _register(self, role):
-        with patch("api.services.auth.UserRegistrationService.send_otp"):
+        # Returns (otp, delivered), like the real one.
+        with patch("api.services.auth.UserRegistrationService.send_otp",
+                   return_value=("1234", True)):
             return self.client.post("/api/jaram/register", {
                 "firstname": "Eve", "lastname": "X", "email": "eve@example.com",
                 "password": "secret123", "role": role}, format="json")

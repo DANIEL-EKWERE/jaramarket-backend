@@ -240,7 +240,7 @@ def rider_register(request):
     The account is NOT verified by this: it can log in and complete its
     application, nothing else. is_verified is set only by a reviewer.
     """
-    from api.services.auth import RegistrationService
+    from api.services.auth import UserRegistrationService
     from apps.accounts.models import Roles
 
     required = ("firstname", "lastname", "email", "password", "phone_number")
@@ -251,15 +251,36 @@ def rider_register(request):
     data = {f: request.data.get(f) for f in required}
     data["role"] = Roles.RIDER
     try:
-        user = RegistrationService().register(data)
+        user = UserRegistrationService().register(data)
     except ValueError as exc:
         return error(str(exc), status=422)
+    except Exception as exc:
+        # Two riders submitting the same email at once get past the
+        # existence check and collide at the database instead. The
+        # customer endpoint already handles this the same way.
+        text = str(exc).lower()
+        if "unique" in text or "duplicate entry" in text:
+            return error("An account with this email already exists.",
+                         status=422)
+        raise
 
     from api.services import rider_onboarding
     rider_onboarding.profile_for(user)
+
+    # The account exists either way, so this is a 201 -- telling the app it
+    # failed would send the rider back to sign up again, straight into
+    # "an account with this email already exists". But if the code never
+    # left, saying "check your email" strands them: the account cannot be
+    # activated and they have nothing to retry with. Say which it was and
+    # let the app point them at resend.
+    delivered = getattr(user, "otp_delivered", True)
     return success(
-        "Account created. Verify your email, then complete your "
-        "application.", {"user_id": user.id, "email": user.email}, status=201)
+        "Account created. Check your email for the code, then complete "
+        "your application." if delivered else
+        "Account created, but we could not send your code just now. "
+        "Tap resend on the next screen.",
+        {"user_id": user.id, "email": user.email,
+         "otp_delivered": bool(delivered)}, status=201)
 
 
 @api_view(["GET"])

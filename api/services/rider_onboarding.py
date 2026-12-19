@@ -85,6 +85,19 @@ def save_details(user, data):
         raise OnboardingError(
             "Your account is suspended. Please contact support.")
 
+    # Everything below is typed by a rider on a phone. A value the model
+    # cannot store has to come back as "fix this field", not as a 500 --
+    # the app shows a server error as "we're having trouble on our end",
+    # which tells them nothing and looks like our fault when it is a typo.
+    data = dict(data)
+    if data.get("licence_expiry"):
+        data["licence_expiry"] = _as_date(data["licence_expiry"])
+    if data.get("vehicle_type"):
+        allowed = [c[0] for c in RiderProfile.VEHICLE_CHOICES]
+        if data["vehicle_type"] not in allowed:
+            raise OnboardingError(
+                "Choose a vehicle type: %s." % ", ".join(allowed))
+
     editable = ("vehicle_type", "plate_number", "vehicle_model",
                 "licence_number", "licence_expiry", "address",
                 "next_of_kin_name", "next_of_kin_phone")
@@ -92,11 +105,53 @@ def save_details(user, data):
         if field in data:
             setattr(profile, field, data[field] or None)
     if "state_id" in data:
-        profile.state_id = data["state_id"] or None
+        profile.state_id = _as_reference("state", data["state_id"])
     if "lga_id" in data:
-        profile.lga_id = data["lga_id"] or None
+        profile.lga_id = _as_reference("lga", data["lga_id"])
     profile.save()
     return profile
+
+
+def _as_date(value):
+    """A date the model can store, or a message naming the field."""
+    from datetime import date, datetime
+
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, datetime):
+        return value.date()
+    from django.utils.dateparse import parse_date, parse_datetime
+
+    text = str(value).strip()
+    parsed = parse_date(text)
+    if parsed is None:
+        stamp = parse_datetime(text)
+        parsed = stamp.date() if stamp else None
+    if parsed is None:
+        raise OnboardingError(
+            "Enter the licence expiry as a date, for example 2030-01-31.")
+    return parsed
+
+
+def _as_reference(kind, value):
+    """A state or LGA id that exists, or None.
+
+    An id that does not exist reaches the database as a foreign key
+    violation, which is a 500. A rider whose app sent a stale geography
+    list should be told to pick again.
+    """
+    if value in (None, "", 0, "0"):
+        return None
+    from apps.geo.models import Lga, State
+
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        raise OnboardingError("Choose your %s from the list." % kind)
+    model = State if kind == "state" else Lga
+    if not model.objects.filter(id=value).exists():
+        raise OnboardingError("Choose your %s from the list." % kind)
+    return value
 
 
 @transaction.atomic

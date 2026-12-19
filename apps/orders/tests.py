@@ -290,7 +290,9 @@ class ReferralEndToEndTests(TestCase):
         Wallet.objects.create(user=inviter, balance=0)
 
         # 1. Friend signs up through the real endpoint with Ada's code.
-        with patch("api.services.auth.UserRegistrationService.send_otp"):
+        # Returns (otp, delivered), like the real one.
+        with patch("api.services.auth.UserRegistrationService.send_otp",
+                   return_value=("1234", True)):
             res = APIClient().post("/api/jaram/register", {
                 "firstname": "Eve", "lastname": "X", "email": "eve@example.com",
                 "password": "secret123", "role": Roles.CUSTOMER,
