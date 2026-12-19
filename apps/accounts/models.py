@@ -37,6 +37,11 @@ class Roles:
         "view_dashboard", "view_orders", "manage_orders", "view_users", "manage_users",
         "view_vendors", "manage_vendors", "view_transactions", "manage_transactions",
         "view_wallets", "manage_withdrawals", "view_reports", "view_logistics",
+        # Reviewing rider applications. Its own slug rather than reusing
+        # manage_users: a logistics manager must be able to approve the
+        # riders they dispatch without also gaining the ability to edit
+        # every customer account.
+        "manage_riders",
         "manage_admins", "manage_roles", "manage_settings", "view_categories", "manage_categories",
         "view_products", "manage_products", "view_ingredients", "manage_ingredients",
         "view_commissions", "manage_commissions",
@@ -50,7 +55,7 @@ class Roles:
     DEFAULT_PERMISSIONS = {
         STATE_ADMIN: ["view_dashboard", "view_orders", "manage_orders", "view_users", "manage_users",
                       "view_vendors", "manage_vendors", "view_transactions", "view_reports",
-                      "view_logistics", "view_categories", "view_products", "view_ingredients",
+                      "view_logistics", "manage_riders", "view_categories", "view_products", "view_ingredients",
                       "view_support", "manage_support"],
         VENDOR_MANAGER: ["view_dashboard", "view_vendors", "manage_vendors", "view_orders", "manage_orders",
                          "view_reports", "view_logistics", "view_categories", "view_products", "manage_products",
@@ -58,7 +63,8 @@ class Roles:
         ACCOUNTS: ["view_dashboard", "view_transactions", "view_wallets", "manage_withdrawals", "view_reports"],
         AUDIT: ["view_transactions", "view_wallets", "view_reports", "view_orders"],
         # The logistics MANAGER: runs the dispatch desk.
-        LOGISTICS: ["view_orders", "manage_orders", "view_logistics"],
+        LOGISTICS: ["view_orders", "manage_orders", "view_logistics",
+                    "manage_riders"],
         # The rider: no dashboard permissions at all. Everything they may do
         # is reachable only through the rider API, which checks the role
         # directly rather than consulting a permission slug.
@@ -68,7 +74,7 @@ class Roles:
         # (see User.scoped_state_ids / webadmin.scoping).
         STATE_REPRESENTATIVE: ["view_dashboard", "view_orders", "manage_orders", "view_users",
                                "manage_users", "view_vendors", "manage_vendors",
-                               "view_reports", "view_logistics",
+                               "view_reports", "view_logistics", "manage_riders",
                                "view_categories", "view_products", "view_ingredients",
                                "view_support", "manage_support"],
     }

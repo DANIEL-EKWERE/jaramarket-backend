@@ -112,7 +112,21 @@ class RiderDispatchService:
             return False, "This rider account is not active."
         profile = RiderProfile.objects.filter(user=user).first()
         if profile is None or not profile.is_verified:
-            return False, "This rider has not been verified."
+            # Say where the application actually stands. "Not verified"
+            # is the same words for "we have not looked yet" and "we said
+            # no, here is why", and a rider can act on only one of them.
+            status = getattr(profile, "onboarding_status", None)
+            if status == RiderProfile.SUBMITTED:
+                return False, ("Your application is under review. You can "
+                               "take jobs once it is approved.")
+            if status == RiderProfile.REJECTED:
+                reason = (profile.rejection_reason or "").strip()
+                return False, ("Your application was not approved%s"
+                               % (": %s" % reason if reason else "."))
+            if status == RiderProfile.SUSPENDED:
+                return False, "Your account is suspended. Contact support."
+            return False, ("Finish your application before you can take "
+                           "jobs.")
         if not profile.is_online:
             return False, "You are offline. Go online to see available jobs."
         if self.active_delivery(user) is not None:

@@ -210,6 +210,18 @@ class RiderProfile(TimestampedModel):
     VEHICLE_CHOICES = [(MOTORCYCLE, "motorcycle"), (BICYCLE, "bicycle"),
                        (CAR, "car"), (VAN, "van")]
 
+    # Where an application is in review. is_verified stays as the single
+    # thing dispatch checks, so nothing in the delivery flow has to learn
+    # about onboarding; this records how it got there and why not.
+    DRAFT = "draft"
+    SUBMITTED = "submitted"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    SUSPENDED = "suspended"
+    ONBOARDING_CHOICES = [(DRAFT, "draft"), (SUBMITTED, "submitted"),
+                          (APPROVED, "approved"), (REJECTED, "rejected"),
+                          (SUSPENDED, "suspended")]
+
     user = models.OneToOneField("accounts.User", on_delete=models.CASCADE,
                                 db_column="user_id", related_name="rider_profile")
     # Verification is a back-office decision; a rider cannot set it.
@@ -218,6 +230,35 @@ class RiderProfile(TimestampedModel):
     vehicle_type = models.CharField(max_length=20, choices=VEHICLE_CHOICES,
                                     default=MOTORCYCLE)
     last_seen_at = models.DateTimeField(null=True, blank=True)
+
+    # ── Onboarding ──────────────────────────────────────────────────────
+    onboarding_status = models.CharField(max_length=20,
+                                         choices=ONBOARDING_CHOICES,
+                                         default=DRAFT)
+    plate_number = models.CharField(max_length=32, null=True, blank=True)
+    vehicle_model = models.CharField(max_length=64, null=True, blank=True)
+    licence_number = models.CharField(max_length=64, null=True, blank=True)
+    licence_expiry = models.DateField(null=True, blank=True)
+    # Where they operate from, so dispatch and review can see at a glance
+    # whether a rider is near the hub they would serve.
+    state = models.ForeignKey("geo.State", on_delete=models.SET_NULL,
+                              null=True, blank=True, db_column="state_id",
+                              related_name="riders")
+    lga = models.ForeignKey("geo.Lga", on_delete=models.SET_NULL,
+                            null=True, blank=True, db_column="lga_id",
+                            related_name="riders")
+    address = models.CharField(max_length=255, null=True, blank=True)
+    # Someone to call if a rider disappears mid-delivery with goods.
+    next_of_kin_name = models.CharField(max_length=120, null=True, blank=True)
+    next_of_kin_phone = models.CharField(max_length=32, null=True, blank=True)
+
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL,
+                                    null=True, blank=True,
+                                    db_column="reviewed_by_id",
+                                    related_name="riders_reviewed")
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.CharField(max_length=255, null=True, blank=True)
 
     class Meta:
         db_table = "rider_profiles"
@@ -310,3 +351,60 @@ class RiderOrderDismissal(TimestampedModel):
 
     def __str__(self):
         return f"{self.rider_id} passed {self.order_id}"
+
+
+class RiderDocument(TimestampedModel):
+    """One uploaded credential, reviewed on its own.
+
+    A row per document rather than four columns on the profile, because
+    each is approved or rejected separately: a rider whose NIN photo is
+    unreadable needs to replace that one file, not resubmit the whole
+    application. The rejection reason has to live beside the document for
+    the app to show "re-upload this one, because X".
+
+    Re-uploading REPLACES the file on the same row and resets it to
+    pending, so the history of a rejection does not linger as a second
+    row claiming the document is still bad.
+    """
+    LICENCE = "licence"
+    NIN = "nin"
+    PHOTO = "photo"
+    VEHICLE_PAPERS = "vehicle_papers"
+    KIND_CHOICES = [
+        (LICENCE, "Driver's licence"),
+        (NIN, "Government ID / NIN"),
+        (PHOTO, "Passport photograph"),
+        (VEHICLE_PAPERS, "Vehicle papers"),
+    ]
+    # Every one of these must be approved before a rider can be verified.
+    REQUIRED_KINDS = (LICENCE, NIN, PHOTO, VEHICLE_PAPERS)
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    STATUS_CHOICES = [(PENDING, "pending"), (APPROVED, "approved"),
+                      (REJECTED, "rejected")]
+
+    rider = models.ForeignKey("accounts.User", on_delete=models.CASCADE,
+                              db_column="rider_id",
+                              related_name="rider_documents")
+    kind = models.CharField(max_length=20, choices=KIND_CHOICES)
+    # Relative S3 key, same convention as every other upload here.
+    file_key = models.CharField(max_length=255)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES,
+                              default=PENDING)
+    rejection_reason = models.CharField(max_length=255, null=True, blank=True)
+    reviewed_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL,
+                                    null=True, blank=True,
+                                    db_column="reviewed_by_id",
+                                    related_name="rider_documents_reviewed")
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "rider_documents"
+        # One current file per kind; a re-upload overwrites it.
+        unique_together = [("rider", "kind")]
+        ordering = ["kind"]
+
+    def __str__(self):
+        return f"{self.rider_id}: {self.kind} ({self.status})"

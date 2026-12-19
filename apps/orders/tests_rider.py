@@ -50,10 +50,17 @@ class RiderEligibilityTests(TestCase):
         self.delivery = make_delivery("ELIG-1")
 
     def test_unverified_rider_is_rejected(self):
+        """The bar is is_verified, whatever the message says.
+
+        The wording moved when onboarding arrived -- an unverified rider
+        now gets told where their application stands rather than the bare
+        word "verified" -- so this asserts the refusal and that the reason
+        is something the rider can act on, not one particular phrase.
+        """
         rider = make_rider("unverified@example.com", verified=False)
         ok, reason = self.svc.is_eligible(rider)
         self.assertFalse(ok)
-        self.assertIn("verified", reason.lower())
+        self.assertTrue(reason.strip(), "a refusal must explain itself")
         with self.assertRaises(ValueError):
             self.svc.accept(rider, self.delivery.id)
 

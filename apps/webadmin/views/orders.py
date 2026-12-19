@@ -454,12 +454,13 @@ def delivery_revoke_view(request, delivery_id):
 
 
 @require_POST
-@perm_required("manage_users")
+@perm_required("manage_riders")
 def rider_verify_view(request, user_id):
     """Approve a rider so they may go online and take work."""
     from apps.orders.models import RiderProfile
 
     rider = get_object_or_404(User, id=user_id, role=Roles.RIDER)
+    ensure_in_scope(request, _rider_state_id(rider.id))
     profile, _ = RiderProfile.objects.get_or_create(user=rider)
     profile.is_verified = request.POST.get("verified") == "1"
     profile.save(update_fields=["is_verified", "updated_at"])
@@ -496,3 +497,110 @@ def logistics_riders_view(request):
         })
     return render(request, "webadmin/orders/logistics_riders.html",
                   {"rows": rows})
+
+
+# ── Rider onboarding review ─────────────────────────────────────────────
+
+def _rider_state_id(rider_id):
+    """The state a rider applied from, or None if they never set one.
+
+    None fails the scope check for a state rep, which is the behaviour we
+    want: an application with no state is not theirs to decide.
+    """
+    from apps.orders.models import RiderProfile
+
+    return (RiderProfile.objects.filter(user_id=rider_id)
+            .values_list("state_id", flat=True).first())
+
+
+@perm_required("manage_riders")
+def rider_applications_view(request):
+    """Applications waiting on a human.
+
+    Separate from the rider roster: the roster answers "who is working",
+    this answers "who is asking to". Mixing them buries a new application
+    among people already on the road.
+    """
+    from apps.orders.models import RiderDocument, RiderProfile
+
+    wanted = request.GET.get("status") or RiderProfile.SUBMITTED
+    # A state rep is a State Admin for their own patch only, so they see
+    # applications from their state and nowhere else.
+    visible = scope(RiderProfile.objects.all(), request, "state_id")
+    profiles = (visible
+                .select_related("user", "state", "lga", "reviewed_by")
+                .order_by("submitted_at", "id"))
+    if wanted != "all":
+        profiles = profiles.filter(onboarding_status=wanted)
+
+    documents = {}
+    for doc in RiderDocument.objects.filter(
+            rider_id__in=[p.user_id for p in profiles]):
+        documents.setdefault(doc.rider_id, []).append(doc)
+
+    rows = []
+    for profile in profiles:
+        docs = documents.get(profile.user_id, [])
+        rows.append({
+            "profile": profile,
+            "documents": docs,
+            "approved_count": sum(1 for d in docs
+                                  if d.status == RiderDocument.APPROVED),
+            "required_count": len(RiderDocument.REQUIRED_KINDS),
+        })
+
+    # Counts built here rather than in the template: Django cannot index a
+    # dict by a loop variable, and the workarounds for it are worse than
+    # just shaping the data properly.
+    tabs = [{"value": value, "label": label.title(),
+             "count": visible.filter(onboarding_status=value).count(),
+             "active": wanted == value}
+            for value, label in RiderProfile.ONBOARDING_CHOICES]
+    return render(request, "webadmin/orders/rider_applications.html", {
+        "rows": rows, "status": wanted, "tabs": tabs,
+        "media_base": getattr(settings, "MEDIA_BASE_URL", ""),
+    })
+
+
+@require_POST
+@perm_required("manage_riders")
+def rider_document_review_view(request, document_id):
+    from api.services import rider_onboarding
+    from apps.orders.models import RiderDocument, RiderProfile
+
+    ensure_in_scope(request, _rider_state_id(
+        get_object_or_404(RiderDocument, id=document_id).rider_id))
+
+    try:
+        document = rider_onboarding.review_document(
+            request.user, document_id,
+            approve=request.POST.get("approve") == "1",
+            reason=request.POST.get("reason"))
+    except rider_onboarding.OnboardingError as exc:
+        messages.error(request, str(exc))
+    else:
+        messages.success(request, "%s marked %s." % (
+            document.get_kind_display(), document.status))
+    return redirect(request.POST.get("next")
+                    or "webadmin:rider_applications")
+
+
+@require_POST
+@perm_required("manage_riders")
+def rider_application_decide_view(request, user_id):
+    from api.services import rider_onboarding
+
+    rider = get_object_or_404(User, id=user_id, role=Roles.RIDER)
+    ensure_in_scope(request, _rider_state_id(rider.id))
+    try:
+        profile = rider_onboarding.decide(
+            request.user, rider,
+            approve=request.POST.get("approve") == "1",
+            reason=request.POST.get("reason"))
+    except rider_onboarding.OnboardingError as exc:
+        messages.error(request, str(exc))
+    else:
+        messages.success(request, "%s %s." % (
+            rider.name, profile.onboarding_status))
+    return redirect(request.POST.get("next")
+                    or "webadmin:rider_applications")

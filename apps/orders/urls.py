@@ -19,6 +19,11 @@ urlpatterns = [
     path("vendor/orders/item/<int:item_id>/decision", v.vendor_decide),
     path("vendor/orders/item/<int:item_id>/deliver", v.vendor_deliver),
     # ── Rider app (ryda) ──
+    path("rider/register", rv.rider_register),
+    path("rider/onboarding", rv.rider_onboarding_status),
+    path("rider/onboarding/details", rv.rider_onboarding_details),
+    path("rider/onboarding/documents", rv.rider_onboarding_document),
+    path("rider/onboarding/submit", rv.rider_onboarding_submit),
     path("rider/me", rv.rider_me),
     path("rider/online", rv.rider_set_online),
     path("rider/location", rv.rider_update_location),

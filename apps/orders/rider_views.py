@@ -224,3 +224,98 @@ def rider_pass_incoming(request, order_id):
     except ValueError as exc:
         return error(str(exc), status=404)
     return success("Order hidden from your incoming list")
+
+
+# ── Onboarding ──────────────────────────────────────────────────────────
+
+@api_view(["POST"])
+@permission_classes([permissions.AllowAny])
+def rider_register(request):
+    """Create a rider account from the app.
+
+    Riders can also be created by an admin; both paths land in the same
+    place -- an account with role=rider and a draft application -- so
+    there is one review flow rather than two.
+
+    The account is NOT verified by this: it can log in and complete its
+    application, nothing else. is_verified is set only by a reviewer.
+    """
+    from api.services.auth import RegistrationService
+    from apps.accounts.models import Roles
+
+    required = ("firstname", "lastname", "email", "password", "phone_number")
+    missing = [f for f in required if not request.data.get(f)]
+    if missing:
+        return error("Please provide: %s." % ", ".join(missing), status=422)
+
+    data = {f: request.data.get(f) for f in required}
+    data["role"] = Roles.RIDER
+    try:
+        user = RegistrationService().register(data)
+    except ValueError as exc:
+        return error(str(exc), status=422)
+
+    from api.services import rider_onboarding
+    rider_onboarding.profile_for(user)
+    return success(
+        "Account created. Verify your email, then complete your "
+        "application.", {"user_id": user.id, "email": user.email}, status=201)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated, IsRider])
+def rider_onboarding_status(request):
+    from api.services import rider_onboarding
+    return success("Onboarding status",
+                   rider_onboarding.status_payload(request.user))
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated, IsRider])
+def rider_onboarding_details(request):
+    """Save the typed half of the application."""
+    from api.services import rider_onboarding
+
+    payload = {k: request.data.get(k) for k in (
+        "vehicle_type", "plate_number", "vehicle_model", "licence_number",
+        "licence_expiry", "address", "next_of_kin_name",
+        "next_of_kin_phone", "state_id", "lga_id") if k in request.data}
+    try:
+        rider_onboarding.save_details(request.user, payload)
+    except rider_onboarding.OnboardingError as exc:
+        return error(str(exc), status=422)
+    return success("Details saved",
+                   rider_onboarding.status_payload(request.user))
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated, IsRider])
+def rider_onboarding_document(request):
+    """Upload one credential. Multipart: kind=<licence|nin|photo|
+    vehicle_papers>, file=<image>."""
+    from api.services import rider_onboarding
+    from api.utils import save_uploaded_file
+
+    kind = request.data.get("kind")
+    upload = request.FILES.get("file")
+    if not kind or not upload:
+        return error("kind and file are required.", status=422)
+    try:
+        key = save_uploaded_file(upload, "rider-documents")
+        rider_onboarding.attach_document(request.user, kind, key)
+    except rider_onboarding.OnboardingError as exc:
+        return error(str(exc), status=422)
+    return success("Document uploaded",
+                   rider_onboarding.status_payload(request.user))
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated, IsRider])
+def rider_onboarding_submit(request):
+    from api.services import rider_onboarding
+    try:
+        rider_onboarding.submit(request.user)
+    except rider_onboarding.OnboardingError as exc:
+        return error(str(exc), status=422)
+    return success("Application submitted for review",
+                   rider_onboarding.status_payload(request.user))
