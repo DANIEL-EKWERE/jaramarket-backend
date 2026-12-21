@@ -84,6 +84,12 @@ def save_details(user, data):
     if profile.onboarding_status == RiderProfile.SUSPENDED:
         raise OnboardingError(
             "Your account is suspended. Please contact support.")
+    if profile.onboarding_status == RiderProfile.SUBMITTED:
+        # Blocking resubmission is pointless if the application can still
+        # be edited underneath the person reviewing it.
+        raise OnboardingError(
+            "Your application is being reviewed, so it cannot be changed "
+            "right now.")
 
     # Everything below is typed by a rider on a phone. A value the model
     # cannot store has to come back as "fix this field", not as a 500 --
@@ -154,13 +160,20 @@ def _as_reference(kind, value):
     return value
 
 
+# How many sheets of vehicle paper one rider may upload. Generous enough
+# for registration, roadworthiness, insurance and a hackney permit, with
+# room to spare; a cap exists so a stuck retry loop cannot fill the bucket.
+MAX_FILES_PER_KIND = 8
+
+
 @transaction.atomic
 def attach_document(user, kind, file_key):
-    """Record an uploaded credential, replacing any previous one.
+    """Record an uploaded credential.
 
-    update_or_create rather than create: a re-upload must overwrite the
-    rejected file and clear its reason, or the rider stays rejected for a
-    document they have already replaced.
+    For a single-file kind this REPLACES what was there: a re-upload must
+    overwrite the rejected file and clear its reason, or the rider stays
+    rejected for a document they have already replaced. For a bundle kind
+    it adds another file instead.
     """
     if kind not in dict(RiderDocument.KIND_CHOICES):
         raise OnboardingError("Unknown document type.")
@@ -168,6 +181,20 @@ def attach_document(user, kind, file_key):
     if profile.onboarding_status == RiderProfile.SUSPENDED:
         raise OnboardingError(
             "Your account is suspended. Please contact support.")
+    if profile.onboarding_status == RiderProfile.SUBMITTED:
+        raise OnboardingError(
+            "Your application is being reviewed, so it cannot be changed "
+            "right now.")
+
+    if RiderDocument.allows_multiple(kind):
+        existing = RiderDocument.objects.filter(rider=user, kind=kind).count()
+        if existing >= MAX_FILES_PER_KIND:
+            raise OnboardingError(
+                "You can upload up to %d of these. Remove one first."
+                % MAX_FILES_PER_KIND)
+        return RiderDocument.objects.create(
+            rider=user, kind=kind, file_key=file_key,
+            status=RiderDocument.PENDING)
 
     document, _ = RiderDocument.objects.update_or_create(
         rider=user, kind=kind,
@@ -179,6 +206,32 @@ def attach_document(user, kind, file_key):
 
 
 @transaction.atomic
+def remove_document(user, document_id):
+    """Drop one file from a bundle.
+
+    Only for the kinds that allow several: removing the single licence
+    would leave a gap the rider has to notice and re-fill, whereas a
+    wrongly photographed third sheet of vehicle paper is just litter.
+    """
+    profile = profile_for(user)
+    if profile.onboarding_status in (RiderProfile.SUBMITTED,
+                                     RiderProfile.APPROVED,
+                                     RiderProfile.SUSPENDED):
+        raise OnboardingError(
+            "Your application cannot be changed right now.")
+
+    document = RiderDocument.objects.filter(rider=user,
+                                            id=document_id).first()
+    if document is None:
+        raise OnboardingError("That document is not on your application.")
+    if not RiderDocument.allows_multiple(document.kind):
+        raise OnboardingError(
+            "Upload a replacement instead of removing this one.")
+    document.delete()
+    return profile
+
+
+@transaction.atomic
 def submit(user):
     """Hand the application to the back office."""
     profile = profile_for(user)
@@ -186,6 +239,13 @@ def submit(user):
         raise OnboardingError("Your application is already approved.")
     if profile.onboarding_status == RiderProfile.SUSPENDED:
         raise OnboardingError("Your account is suspended.")
+    if profile.onboarding_status == RiderProfile.SUBMITTED:
+        # Resubmitting reset submitted_at, which is the review queue's
+        # ordering -- so it quietly sent the rider to the back of the
+        # queue they were already in.
+        raise OnboardingError(
+            "Your application is already with our team. We will let you "
+            "know as soon as it has been reviewed.")
 
     gaps = missing_fields(profile)
     if gaps:
@@ -238,11 +298,17 @@ def decide(reviewer, rider, approve, reason=None):
     profile = profile_for(rider)
 
     if approve:
-        docs = {d.kind: d for d in
-                RiderDocument.objects.filter(rider=rider)}
-        unapproved = [k for k in RiderDocument.REQUIRED_KINDS
-                      if docs.get(k) is None
-                      or docs[k].status != RiderDocument.APPROVED]
+        # Grouped into lists, not one row per kind: a kind can now hold
+        # several files, and a dict comprehension kept only the last of
+        # them -- so approving one sheet of vehicle paper would have
+        # passed the whole bundle, unreviewed sheets included.
+        by_kind = {}
+        for document in RiderDocument.objects.filter(rider=rider):
+            by_kind.setdefault(document.kind, []).append(document)
+        unapproved = [
+            k for k in RiderDocument.REQUIRED_KINDS
+            if not by_kind.get(k)
+            or any(d.status != RiderDocument.APPROVED for d in by_kind[k])]
         if unapproved:
             raise OnboardingError(
                 "Approve every document first. Outstanding: %s." % ", ".join(
@@ -273,28 +339,85 @@ def decide(reviewer, rider, approve, reason=None):
 def status_payload(user):
     """Everything the app needs to render the onboarding screen."""
     profile = profile_for(user)
-    documents = list(RiderDocument.objects.filter(rider=user))
-    by_kind = {d.kind: d for d in documents}
+    by_kind = {}
+    for document in RiderDocument.objects.filter(rider=user):
+        by_kind.setdefault(document.kind, []).append(document)
     return {
         "status": profile.onboarding_status,
         "is_verified": profile.is_verified,
         "rejection_reason": profile.rejection_reason,
         "submitted_at": profile.submitted_at,
+        # The values themselves, so the app can show a returning rider
+        # what they already entered. Without these the form comes up blank
+        # every time -- and a rejected applicant cannot see which of their
+        # own answers they are being asked to correct.
+        "details": {
+            "vehicle_type": profile.vehicle_type,
+            "plate_number": profile.plate_number,
+            "vehicle_model": profile.vehicle_model,
+            "licence_number": profile.licence_number,
+            "licence_expiry": profile.licence_expiry,
+            "address": profile.address,
+            "next_of_kin_name": profile.next_of_kin_name,
+            "next_of_kin_phone": profile.next_of_kin_phone,
+            "state_id": profile.state_id,
+            "state": profile.state.name if profile.state else None,
+            "lga_id": profile.lga_id,
+            "lga": profile.lga.name if profile.lga else None,
+        },
         "missing_fields": missing_fields(profile),
         "missing_documents": missing_documents(profile),
         "can_submit": (not missing_fields(profile)
                        and not missing_documents(profile)
                        and profile.onboarding_status in
                        (RiderProfile.DRAFT, RiderProfile.REJECTED)),
-        "documents": [
+        "documents": [_document_group(kind, by_kind.get(kind, []))
+                      for kind in RiderDocument.REQUIRED_KINDS],
+    }
+
+
+def _file_url(file_key):
+    """Absolute URL for an uploaded document, so the app can show it."""
+    if not file_key:
+        return None
+    if file_key.startswith(("http://", "https://")):
+        return file_key
+    from django.conf import settings
+
+    base = (getattr(settings, "MEDIA_BASE_URL", "") or "").rstrip("/")
+    return f"{base}/{file_key}" if base else file_key
+
+
+def _document_group(kind, documents):
+    """One row of the app's document list.
+
+    The group keeps a single status so the existing UI still reads, and
+    carries every file beneath it so a bundle can show them all. The
+    group's status is the worst of its files: one rejected sheet makes
+    the bundle rejected, because that is what the rider must act on.
+    """
+    order = {RiderDocument.REJECTED: 0, RiderDocument.PENDING: 1,
+             RiderDocument.APPROVED: 2}
+    worst = None
+    for document in documents:
+        if worst is None or order.get(document.status, 1) < order.get(worst.status, 1):
+            worst = document
+    return {
+        "kind": kind,
+        "label": dict(RiderDocument.KIND_CHOICES)[kind],
+        "multiple": RiderDocument.allows_multiple(kind),
+        "max_files": (MAX_FILES_PER_KIND
+                      if RiderDocument.allows_multiple(kind) else 1),
+        "uploaded": bool(documents),
+        "status": worst.status if worst else None,
+        "rejection_reason": worst.rejection_reason if worst else None,
+        "files": [
             {
-                "kind": kind,
-                "label": dict(RiderDocument.KIND_CHOICES)[kind],
-                "uploaded": kind in by_kind,
-                "status": by_kind[kind].status if kind in by_kind else None,
-                "rejection_reason": (by_kind[kind].rejection_reason
-                                     if kind in by_kind else None),
+                "id": d.id,
+                "url": _file_url(d.file_key),
+                "status": d.status,
+                "rejection_reason": d.rejection_reason,
             }
-            for kind in RiderDocument.REQUIRED_KINDS
+            for d in documents
         ],
     }

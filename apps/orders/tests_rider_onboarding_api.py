@@ -210,3 +210,377 @@ class DetailsValidationTests(_Base):
                     self._post(state_id=999999)):
             self.assertEqual(res["Content-Type"].split(";")[0],
                              "application/json")
+
+
+class CanSubmitTests(_Base):
+    """can_submit drives the app's Submit button.
+
+    Every required field has to be one the rider can actually fill in.
+    state_id and lga_id were required here while the app's form had no
+    pickers for them, so can_submit was false forever and no rider could
+    submit an application at all.
+    """
+
+    def _status(self):
+        return self.client.get(STATUS).json()["data"]
+
+    def _complete(self):
+        self.client.post(DETAILS, self.details_body(), format="json")
+        for kind in RiderDocument.REQUIRED_KINDS:
+            self.client.post(DOCUMENTS, {
+                "kind": kind,
+                "file": SimpleUploadedFile("d.png", _png(), "image/png"),
+            }, format="multipart")
+
+    def test_a_new_application_cannot_be_submitted(self):
+        self.assertFalse(self._status()["can_submit"])
+
+    @override_settings(MEDIA_ROOT="/tmp/ryda-test-media")
+    def test_a_complete_application_can_be(self):
+        self._complete()
+        self.assertTrue(self._status()["can_submit"],
+                        "the Submit button would be dead")
+
+    @override_settings(MEDIA_ROOT="/tmp/ryda-test-media")
+    def test_nothing_is_still_reported_missing(self):
+        self._complete()
+        status = self._status()
+        self.assertEqual(status["missing_fields"], [])
+        self.assertEqual(status["missing_documents"], [])
+
+    def test_every_required_field_is_one_the_details_endpoint_accepts(self):
+        """The guard that would have caught this.
+
+        A field required for submission but not settable through the API
+        is a dead end: the rider is told to complete something they have
+        no way to send.
+        """
+        from api.services.rider_onboarding import REQUIRED_FIELDS
+
+        self.client.post(DETAILS, self.details_body(), format="json")
+        profile = RiderProfile.objects.get(user=self.rider)
+        unsettable = [f for f in REQUIRED_FIELDS
+                      if not getattr(profile, f, None)]
+        self.assertEqual(unsettable, [],
+                         "required but not set by a full details payload")
+
+    def test_the_details_payload_names_every_required_field(self):
+        """Mirrors what the app's form sends, so a field added to
+        REQUIRED_FIELDS without a form control fails here."""
+        from api.services.rider_onboarding import REQUIRED_FIELDS
+
+        sent = set(self.details_body())
+        missing = [f for f in REQUIRED_FIELDS if f not in sent]
+        self.assertEqual(missing, [],
+                         "required fields the sign-up form does not send")
+
+
+class SavedDetailsAreReadableTests(_Base):
+    """The app refills its form from this. Without the values a returning
+    rider -- especially a rejected one asked to correct an answer -- gets
+    a blank form and cannot see what they wrote."""
+
+    def test_saved_values_come_back(self):
+        self.client.post(DETAILS, self.details_body(), format="json")
+        details = self.client.get(STATUS).json()["data"]["details"]
+        self.assertEqual(details["plate_number"], "AKW-123-XY")
+        self.assertEqual(details["licence_number"], "LIC-99")
+        self.assertEqual(details["address"], "12 Road")
+
+    def test_the_place_comes_back_as_both_id_and_name(self):
+        """The id restores the dropdown; the name is what a person reads."""
+        self.client.post(DETAILS, self.details_body(), format="json")
+        details = self.client.get(STATUS).json()["data"]["details"]
+        self.assertEqual(details["state_id"], self.state.id)
+        self.assertEqual(details["state"], "Akwa Ibom")
+        self.assertEqual(details["lga_id"], self.lga.id)
+        self.assertEqual(details["lga"], "Uyo")
+
+    def test_a_new_application_reports_blanks_not_a_crash(self):
+        details = self.client.get(STATUS).json()["data"]["details"]
+        self.assertIsNone(details["plate_number"])
+        self.assertIsNone(details["state_id"])
+
+
+@override_settings(MEDIA_ROOT="/tmp/ryda-test-media")
+class LockedWhileUnderReviewTests(_Base):
+    """Once an application is with the back office it stops moving.
+
+    submit() blocked approved and suspended but not submitted, so a rider
+    could press Submit again -- which reset submitted_at, the review
+    queue's ordering, quietly sending them to the back of the queue they
+    were already in. Details and documents were editable too, so the
+    application could change underneath the person reviewing it.
+    """
+
+    def _submit(self):
+        self.client.post(DETAILS, self.details_body(), format="json")
+        for kind in RiderDocument.REQUIRED_KINDS:
+            self.client.post(DOCUMENTS, {
+                "kind": kind,
+                "file": SimpleUploadedFile("d.png", _png(), "image/png"),
+            }, format="multipart")
+        return self.client.post(SUBMIT)
+
+    def test_the_first_submission_is_accepted(self):
+        self.assertEqual(self._submit().status_code, 200)
+
+    def test_a_second_submission_is_refused(self):
+        self._submit()
+        res = self.client.post(SUBMIT)
+        self.assertEqual(res.status_code, 422, res.content)
+        self.assertIn("already with our team", res.json()["message"])
+
+    def test_the_queue_position_is_not_reset(self):
+        self._submit()
+        first = RiderProfile.objects.get(user=self.rider).submitted_at
+        self.client.post(SUBMIT)
+        self.assertEqual(RiderProfile.objects.get(user=self.rider)
+                         .submitted_at, first)
+
+    def test_details_cannot_be_changed_under_the_reviewer(self):
+        self._submit()
+        res = self.client.post(
+            DETAILS, {**self.details_body(), "plate_number": "NEW-999-ZZ"},
+            format="json")
+        self.assertEqual(res.status_code, 422, res.content)
+        self.assertEqual(RiderProfile.objects.get(user=self.rider)
+                         .plate_number, "AKW-123-XY")
+
+    def test_documents_cannot_be_swapped_under_the_reviewer(self):
+        self._submit()
+        res = self.client.post(DOCUMENTS, {
+            "kind": "licence",
+            "file": SimpleUploadedFile("new.png", _png(), "image/png"),
+        }, format="multipart")
+        self.assertEqual(res.status_code, 422, res.content)
+
+    def test_can_submit_is_false_while_under_review(self):
+        """What the app's button reads."""
+        self._submit()
+        self.assertFalse(self.client.get(STATUS).json()["data"]["can_submit"])
+
+    def test_a_rejected_rider_may_submit_again(self):
+        """The lock is for review, not forever."""
+        self._submit()
+        profile = RiderProfile.objects.get(user=self.rider)
+        profile.onboarding_status = RiderProfile.REJECTED
+        profile.save(update_fields=["onboarding_status"])
+        self.assertEqual(self.client.post(SUBMIT).status_code, 200)
+
+
+@override_settings(MEDIA_ROOT="/tmp/ryda-test-media")
+class VehiclePapersBundleTests(_Base):
+    """Vehicle papers are a bundle in Nigeria -- registration,
+    roadworthiness, insurance, hackney permit. One upload slot meant
+    photographing a pile of paper in a single frame."""
+
+    def _upload(self, kind="vehicle_papers"):
+        return self.client.post(DOCUMENTS, {
+            "kind": kind,
+            "file": SimpleUploadedFile("v.png", _png(), "image/png"),
+        }, format="multipart")
+
+    def _group(self, kind="vehicle_papers"):
+        documents = self.client.get(STATUS).json()["data"]["documents"]
+        return next(d for d in documents if d["kind"] == kind)
+
+    def test_several_papers_are_all_kept(self):
+        for _ in range(3):
+            self._upload()
+        self.assertEqual(
+            RiderDocument.objects.filter(rider=self.rider,
+                                         kind="vehicle_papers").count(), 3)
+
+    def test_they_all_come_back_in_one_group(self):
+        for _ in range(3):
+            self._upload()
+        self.assertEqual(len(self._group()["files"]), 3)
+
+    def test_the_group_is_marked_as_taking_several(self):
+        group = self._group()
+        self.assertTrue(group["multiple"])
+        self.assertGreater(group["max_files"], 1)
+
+    def test_a_single_kind_still_replaces_rather_than_piles_up(self):
+        self._upload(kind="licence")
+        self._upload(kind="licence")
+        self.assertEqual(
+            RiderDocument.objects.filter(rider=self.rider,
+                                         kind="licence").count(), 1)
+        self.assertFalse(self._group("licence")["multiple"])
+
+    def test_there_is_a_limit(self):
+        from api.services.rider_onboarding import MAX_FILES_PER_KIND
+        for _ in range(MAX_FILES_PER_KIND):
+            self._upload()
+        res = self._upload()
+        self.assertEqual(res.status_code, 422)
+        self.assertIn("up to", res.json()["message"])
+
+    def test_one_paper_can_be_removed(self):
+        self._upload()
+        self._upload()
+        first = RiderDocument.objects.filter(
+            rider=self.rider, kind="vehicle_papers").first()
+        res = self.client.post(
+            f"/api/jaram/rider/onboarding/documents/{first.id}/remove")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(
+            RiderDocument.objects.filter(rider=self.rider,
+                                         kind="vehicle_papers").count(), 1)
+
+    def test_a_single_kind_cannot_be_removed(self):
+        """Removing the one licence leaves a gap the rider has to notice;
+        replacing it does not."""
+        self._upload(kind="licence")
+        doc = RiderDocument.objects.get(rider=self.rider, kind="licence")
+        res = self.client.post(
+            f"/api/jaram/rider/onboarding/documents/{doc.id}/remove")
+        self.assertEqual(res.status_code, 422)
+        self.assertIn("replacement", res.json()["message"])
+
+    def test_another_riders_document_cannot_be_removed(self):
+        other = User.objects.create(email="other@example.com", firstname="O",
+                                    lastname="Ther", role=Roles.RIDER,
+                                    is_active=True)
+        doc = RiderDocument.objects.create(rider=other, kind="vehicle_papers",
+                                           file_key="x.png")
+        res = self.client.post(
+            f"/api/jaram/rider/onboarding/documents/{doc.id}/remove")
+        self.assertEqual(res.status_code, 422)
+        self.assertTrue(RiderDocument.objects.filter(id=doc.id).exists())
+
+
+@override_settings(MEDIA_ROOT="/tmp/ryda-test-media",
+                   MEDIA_BASE_URL="https://cdn.example.com")
+class DocumentPreviewTests(_Base):
+    """The app shows these back to the rider.
+
+    Riders photograph documents on the street with no way to tell a usable
+    shot from a blurred one until a reviewer rejects it days later. The
+    payload carried no URL at all, so nothing could be shown.
+    """
+
+    def _files(self, kind="licence"):
+        documents = self.client.get(STATUS).json()["data"]["documents"]
+        group = next(d for d in documents if d["kind"] == kind)
+        return group["files"]
+
+    def _upload(self, kind="licence"):
+        return self.client.post(DOCUMENTS, {
+            "kind": kind,
+            "file": SimpleUploadedFile("l.png", _png(), "image/png"),
+        }, format="multipart")
+
+    def test_an_uploaded_document_has_a_viewable_url(self):
+        self._upload()
+        files = self._files()
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0]["url"].startswith("http"),
+                        "Image.network needs an absolute URL")
+
+    def test_an_s3_key_is_prefixed_with_the_media_base(self):
+        """What production stores: a relative key, which is only useful to
+        the app once the bucket URL is in front of it."""
+        RiderDocument.objects.create(rider=self.rider, kind="nin",
+                                     file_key="rider-documents/abc.jpg")
+        self.assertEqual(self._files("nin")[0]["url"],
+                         "https://cdn.example.com/rider-documents/abc.jpg")
+
+    def test_an_absolute_url_is_not_prefixed_twice(self):
+        """What local dev stores. Prefixing it again would 404."""
+        RiderDocument.objects.create(
+            rider=self.rider, kind="photo",
+            file_key="http://localhost:8000/media/rider-documents/a.jpg")
+        self.assertEqual(
+            self._files("photo")[0]["url"],
+            "http://localhost:8000/media/rider-documents/a.jpg")
+
+    def test_each_file_carries_its_own_id_for_removal(self):
+        self._upload()
+        doc = RiderDocument.objects.get(rider=self.rider, kind="licence")
+        self.assertEqual(self._files()[0]["id"], doc.id)
+
+    def test_nothing_uploaded_means_no_files(self):
+        self.assertEqual(self._files(), [])
+
+    @override_settings(MEDIA_BASE_URL="")
+    def test_a_missing_media_base_does_not_crash_the_screen(self):
+        """It degrades to a relative key rather than taking the whole
+        onboarding screen down."""
+        self._upload()
+        res = self.client.get(STATUS)
+        self.assertEqual(res.status_code, 200)
+        self.assertIsNotNone(self._files()[0]["url"])
+
+
+class BundleApprovalTests(TestCase):
+    """A reviewer approving a bundle has to approve every sheet.
+
+    status was read per kind through a dict keyed by kind, which kept only
+    the last row -- so approving one sheet of vehicle paper would have
+    passed the bundle with the rest unreviewed.
+    """
+
+    def setUp(self):
+        self.rider = User.objects.create(email="b@example.com", firstname="B",
+                                         lastname="Und", role=Roles.RIDER,
+                                         is_active=True)
+        self.reviewer = User.objects.create(email="rev@example.com",
+                                            firstname="R", lastname="Ev",
+                                            role=Roles.SUPER_ADMIN,
+                                            is_active=True)
+        state = State.objects.create(name="Akwa Ibom")
+        lga = Lga.objects.create(name="Uyo", state=state)
+        from api.services import rider_onboarding as onboarding
+        from datetime import date
+        onboarding.save_details(self.rider, {
+            "vehicle_type": RiderProfile.MOTORCYCLE,
+            "plate_number": "AKW-1", "licence_number": "L-1",
+            "licence_expiry": date(2030, 1, 1), "address": "1 Road",
+            "next_of_kin_name": "K", "next_of_kin_phone": "080",
+            "state_id": state.id, "lga_id": lga.id})
+        for kind in (RiderDocument.LICENCE, RiderDocument.NIN,
+                     RiderDocument.PHOTO):
+            onboarding.attach_document(self.rider, kind, f"{kind}.png")
+        # Three sheets of vehicle paper.
+        for n in range(3):
+            onboarding.attach_document(self.rider,
+                                       RiderDocument.VEHICLE_PAPERS,
+                                       f"paper{n}.png")
+        onboarding.submit(self.rider)
+
+    def _approve_all_but_one_paper(self):
+        from api.services import rider_onboarding as onboarding
+        papers = list(RiderDocument.objects.filter(
+            rider=self.rider, kind=RiderDocument.VEHICLE_PAPERS))
+        for doc in RiderDocument.objects.filter(rider=self.rider):
+            if doc.id == papers[-1].id:
+                continue
+            onboarding.review_document(self.reviewer, doc.id, approve=True)
+        return papers[-1]
+
+    def test_approval_is_refused_while_one_sheet_is_unreviewed(self):
+        from api.services import rider_onboarding as onboarding
+        self._approve_all_but_one_paper()
+        with self.assertRaises(onboarding.OnboardingError):
+            onboarding.decide(self.reviewer, self.rider, approve=True)
+
+    def test_the_rider_is_not_verified_by_that_attempt(self):
+        from api.services import rider_onboarding as onboarding
+        self._approve_all_but_one_paper()
+        try:
+            onboarding.decide(self.reviewer, self.rider, approve=True)
+        except onboarding.OnboardingError:
+            pass
+        self.assertFalse(
+            RiderProfile.objects.get(user=self.rider).is_verified)
+
+    def test_approval_succeeds_once_every_sheet_is_approved(self):
+        from api.services import rider_onboarding as onboarding
+        last = self._approve_all_but_one_paper()
+        onboarding.review_document(self.reviewer, last.id, approve=True)
+        onboarding.decide(self.reviewer, self.rider, approve=True)
+        self.assertTrue(
+            RiderProfile.objects.get(user=self.rider).is_verified)

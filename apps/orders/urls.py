@@ -23,6 +23,8 @@ urlpatterns = [
     path("rider/onboarding", rv.rider_onboarding_status),
     path("rider/onboarding/details", rv.rider_onboarding_details),
     path("rider/onboarding/documents", rv.rider_onboarding_document),
+    path("rider/onboarding/documents/<int:document_id>/remove",
+         rv.rider_onboarding_document_remove),
     path("rider/onboarding/submit", rv.rider_onboarding_submit),
     path("rider/me", rv.rider_me),
     path("rider/online", rv.rider_set_online),

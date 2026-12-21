@@ -332,6 +332,19 @@ def rider_onboarding_document(request):
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated, IsRider])
+def rider_onboarding_document_remove(request, document_id):
+    """Drop one file from a multi-file credential (vehicle papers)."""
+    from api.services import rider_onboarding
+    try:
+        rider_onboarding.remove_document(request.user, document_id)
+    except rider_onboarding.OnboardingError as exc:
+        return error(str(exc), status=422)
+    return success("Document removed",
+                   rider_onboarding.status_payload(request.user))
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated, IsRider])
 def rider_onboarding_submit(request):
     from api.services import rider_onboarding
     try:

@@ -378,6 +378,15 @@ class RiderDocument(TimestampedModel):
     ]
     # Every one of these must be approved before a rider can be verified.
     REQUIRED_KINDS = (LICENCE, NIN, PHOTO, VEHICLE_PAPERS)
+    # Kinds that are genuinely several documents. Vehicle papers are a
+    # bundle in Nigeria -- registration, roadworthiness, insurance, hackney
+    # permit -- and forcing them into one upload meant photographing a pile
+    # of paper in one frame, which is unreadable at review.
+    MULTIPLE_KINDS = (VEHICLE_PAPERS,)
+
+    @classmethod
+    def allows_multiple(cls, kind):
+        return kind in cls.MULTIPLE_KINDS
 
     PENDING = "pending"
     APPROVED = "approved"
@@ -402,9 +411,16 @@ class RiderDocument(TimestampedModel):
 
     class Meta:
         db_table = "rider_documents"
-        # One current file per kind; a re-upload overwrites it.
-        unique_together = [("rider", "kind")]
-        ordering = ["kind"]
+        # One current file per kind, EXCEPT the kinds that are a bundle --
+        # those get a row each. A plain unique_together would have capped
+        # vehicle papers at a single sheet.
+        constraints = [
+            models.UniqueConstraint(
+                fields=["rider", "kind"],
+                condition=~models.Q(kind="vehicle_papers"),
+                name="one_document_per_single_kind"),
+        ]
+        ordering = ["kind", "id"]
 
     def __str__(self):
         return f"{self.rider_id}: {self.kind} ({self.status})"
