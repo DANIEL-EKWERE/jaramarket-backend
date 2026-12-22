@@ -546,7 +546,11 @@ def rider_applications_view(request):
             "documents": docs,
             "approved_count": sum(1 for d in docs
                                   if d.status == RiderDocument.APPROVED),
-            "required_count": len(RiderDocument.REQUIRED_KINDS),
+            # Counted against the files actually uploaded, not the four
+            # kinds: vehicle papers can be several sheets, so "5 of 4
+            # approved" was reachable and read like a bug.
+            "required_count": max(len(docs),
+                                  len(RiderDocument.REQUIRED_KINDS)),
         })
 
     # Counts built here rather than in the template: Django cannot index a

@@ -243,3 +243,34 @@ class WithdrawalWordingTests(TestCase):
              patch("api.notifications.send_email"):
             payment_notification(self.user, 5000, "success", "TRF-1")
         self.assertEqual(sent[0]["title"], "Withdrawal Update")
+
+
+class TransactionDetailTests(TestCase):
+    """Tapping a row in the wallet history opens that same row."""
+
+    def setUp(self):
+        from api.services.order import TransactionLogService
+        self.user = User.objects.create_user(
+            "a@example.com", "secret123", firstname="A", lastname="B",
+            role=Roles.VENDOR, is_active=True)
+        other = User.objects.create_user(
+            "z@example.com", "secret123", firstname="Z", lastname="Y",
+            role=Roles.CUSTOMER, is_active=True)
+        for u in (self.user, other):
+            Wallet.objects.create(user=u, balance=0)
+        TransactionLogService.credit(self.user.id, USER_TYPE, 450, comment="Order payout")
+        self.others = TransactionLogService.credit(other.id, USER_TYPE, 99, comment="Theirs")
+        self.client = APIClient()
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {issue_tokens(self.user)['access_token']}")
+
+    def test_detail_matches_the_list_row(self):
+        row = self.client.get("/api/jaram/payments").json()["data"][0]
+        res = self.client.get(f"/api/jaram/payments/{row['id']}")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(res.json()["data"], row)
+        self.assertEqual(row["amount"], "450.0")
+
+    def test_cannot_open_someone_elses_transaction(self):
+        res = self.client.get(f"/api/jaram/payments/{self.others.id}")
+        self.assertEqual(res.status_code, 404)

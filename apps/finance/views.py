@@ -136,38 +136,44 @@ def payments_all(request):
         account_owner_id=request.user.id,
     ).order_by("-created_at")
 
-    user_name = request.user.name
-    unit = TransactionLog.SMALLEST_CURRENCY_UNIT  # 100 — amounts stored in kobo-equivalent
-
-    data = [
-        {
-            "id": t.id,
-            "txn_ref": t.reference or "",
-            "amount": str(round(t.amount / unit, 2)),
-            # Flutter wallet screen checks `status == 'success'` to colour-code
-            # direction: green + for credits, red - for debits.
-            "status": "success" if t.transaction_type == "credit" else "debit",
-            "provider": "wallet",
-            "gateway_response": t.comment or (
-                "Wallet credited" if t.transaction_type == "credit" else "Wallet debited"
-            ),
-            "transaction_mode": t.transaction_type or "",
-            "user_name": user_name,
-            "created_at": t.created_at.isoformat() if t.created_at else "",
-        }
-        for t in qs[:100]
-    ]
+    data = [_transaction_row(t, request.user.name) for t in qs[:100]]
     return success("Transactions retrieved successfully", data)
+
+
+def _transaction_row(t, user_name):
+    """One wallet transaction as both apps show it, in the list and the receipt."""
+    unit = TransactionLog.SMALLEST_CURRENCY_UNIT  # 100 — amounts stored in kobo-equivalent
+    return {
+        "id": t.id,
+        "txn_ref": t.reference or "",
+        "amount": str(round(t.amount / unit, 2)),
+        # Flutter wallet screen checks `status == 'success'` to colour-code
+        # direction: green + for credits, red - for debits.
+        "status": "success" if t.transaction_type == "credit" else "debit",
+        "provider": "wallet",
+        "gateway_response": t.comment or (
+            "Wallet credited" if t.transaction_type == "credit" else "Wallet debited"
+        ),
+        "transaction_mode": t.transaction_type or "",
+        "user_name": user_name,
+        "created_at": t.created_at.isoformat() if t.created_at else "",
+    }
 
 
 @api_view(["GET"])
 def payment_show(request, id):
-    p = PaymentLog.objects.filter(id=id).first()
-    if not p:
-        return error("Payment not found", status=404)
-    return success("Payment retrieved", {"id": p.id, "txn_ref": p.txn_ref, "amount": p.amount,
-                                         "status": p.status, "provider": p.provider,
-                                         "meta": p.meta, "created_at": p.created_at})
+    """One entry from the wallet history (payments_all), for the receipt.
+
+    The ids the apps get come from TransactionLog, but this used to look them
+    up in PaymentLog: a different table, so almost every tap said "not
+    found" -- and since it never checked the owner, an id that happened to
+    match returned someone else's payment. Only the caller's own rows now.
+    """
+    t = TransactionLog.objects.filter(
+        id=id, account_owner_type=USER_TYPE, account_owner_id=request.user.id).first()
+    if not t:
+        return error("Transaction not found", status=404)
+    return success("Transaction retrieved", _transaction_row(t, request.user.name))
 
 
 @api_view(["GET"])

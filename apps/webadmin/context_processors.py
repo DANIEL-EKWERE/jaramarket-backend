@@ -9,9 +9,23 @@ def sidebar_counts(request):
     user = getattr(request, "user", None)
     if not (user and user.is_authenticated and getattr(user, "has_perm_slug", None)):
         return {}
-    if not user.has_perm_slug("view_support"):
-        return {}
-    from apps.support.models import HelpTicket
+
     from .scoping import scope
-    qs = scope(HelpTicket.objects.filter(status="open"), request, "user__state_id")
-    return {"open_ticket_count": qs.count()}
+    counts = {}
+
+    if user.has_perm_slug("view_support"):
+        from apps.support.models import HelpTicket
+        counts["open_ticket_count"] = scope(
+            HelpTicket.objects.filter(status="open"), request,
+            "user__state_id").count()
+
+    # Rider applications sit waiting on a person, so the sidebar has to say
+    # so -- an application nobody is told about is one nobody reviews.
+    if user.has_perm_slug("manage_riders"):
+        from apps.orders.models import RiderProfile
+        counts["pending_application_count"] = scope(
+            RiderProfile.objects.filter(
+                onboarding_status=RiderProfile.SUBMITTED),
+            request, "state_id").count()
+
+    return counts

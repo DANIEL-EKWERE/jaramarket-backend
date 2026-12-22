@@ -7,7 +7,7 @@ makes a bad decision look like a reviewed one.
 from datetime import date
 
 from django.template.loader import render_to_string
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from api.services import rider_onboarding as onboarding
 from apps.accounts.models import Roles, User
@@ -229,3 +229,139 @@ class VerifyScopeTests(StateRepScopeTests):
         rider_verify_view.__wrapped__.__wrapped__(request, self.local.id)
         self.assertTrue(
             RiderProfile.objects.get(user=self.local).is_verified)
+
+
+class ReviewPageIsReachableTests(TestCase):
+    """The page existed, worked, and was linked from nowhere.
+
+    A review page nobody can navigate to is a page nobody reviews from.
+    Only reachable by typing the URL, which no reviewer was ever told.
+    """
+
+    def setUp(self):
+        self.client.force_login(User.objects.create(
+            email="boss3@example.com", firstname="B", lastname="Oss",
+            role=Roles.SUPER_ADMIN, is_active=True, is_staff=True))
+
+    def test_the_sidebar_links_to_it(self):
+        html = self.client.get("/dashboard/").content.decode()
+        self.assertIn("/dashboard/logistics/applications", html)
+
+    def test_the_link_is_named_so_a_reviewer_recognises_it(self):
+        html = self.client.get("/dashboard/").content.decode()
+        self.assertIn("Rider Applications", html)
+
+    def test_someone_without_the_permission_does_not_see_it(self):
+        self.client.force_login(User.objects.create(
+            email="vm@example.com", firstname="V", lastname="M",
+            role=Roles.VENDOR_MANAGER, is_active=True, is_staff=True))
+        html = self.client.get("/dashboard/").content.decode()
+        self.assertNotIn("/dashboard/logistics/applications", html)
+
+    def test_the_page_itself_opens(self):
+        res = self.client.get("/dashboard/logistics/applications")
+        self.assertEqual(res.status_code, 200)
+
+
+class PendingBadgeTests(TestCase):
+    """How a reviewer learns an application is waiting at all."""
+
+    def setUp(self):
+        self.admin = User.objects.create(
+            email="boss4@example.com", firstname="B", lastname="Oss",
+            role=Roles.SUPER_ADMIN, is_active=True, is_staff=True)
+        self.client.force_login(self.admin)
+
+    def _submitted_application(self):
+        rider = User.objects.create(email="r2@example.com", firstname="R",
+                                    lastname="Two", role=Roles.RIDER,
+                                    is_active=True)
+        state = State.objects.create(name="Akwa Ibom")
+        lga = Lga.objects.create(name="Uyo", state=state)
+        onboarding.save_details(rider, {
+            "vehicle_type": RiderProfile.MOTORCYCLE,
+            "plate_number": "AK-1", "licence_number": "L-1",
+            "licence_expiry": date(2030, 1, 1), "address": "1 Road",
+            "next_of_kin_name": "K", "next_of_kin_phone": "080",
+            "state_id": state.id, "lga_id": lga.id})
+        for kind in RiderDocument.REQUIRED_KINDS:
+            onboarding.attach_document(rider, kind, "docs/%s.jpg" % kind)
+        onboarding.submit(rider)
+        return rider
+
+    def test_a_waiting_application_is_counted(self):
+        self._submitted_application()
+        res = self.client.get("/dashboard/")
+        self.assertEqual(res.context["pending_application_count"], 1)
+
+    def test_nothing_waiting_shows_no_count(self):
+        res = self.client.get("/dashboard/")
+        self.assertEqual(res.context.get("pending_application_count", 0), 0)
+
+    def test_an_approved_application_stops_being_counted(self):
+        rider = self._submitted_application()
+        for doc in RiderDocument.objects.filter(rider=rider):
+            onboarding.review_document(self.admin, doc.id, approve=True)
+        onboarding.decide(self.admin, rider, approve=True)
+        res = self.client.get("/dashboard/")
+        self.assertEqual(res.context["pending_application_count"], 0)
+
+    def test_support_tickets_are_still_counted_alongside(self):
+        """The processor was rewritten to return several counts; the one
+        that was already there has to survive it."""
+        res = self.client.get("/dashboard/")
+        self.assertIn("open_ticket_count", res.context)
+
+
+class DocumentLinksTests(TestCase):
+    """The reviewer has to be able to see the actual document."""
+
+    def setUp(self):
+        self.admin = User.objects.create(
+            email="boss5@example.com", firstname="B", lastname="Oss",
+            role=Roles.SUPER_ADMIN, is_active=True, is_staff=True)
+        self.client.force_login(self.admin)
+        self.rider = User.objects.create(email="r3@example.com",
+                                         firstname="R", lastname="Three",
+                                         role=Roles.RIDER, is_active=True)
+        state = State.objects.create(name="Akwa Ibom")
+        lga = Lga.objects.create(name="Uyo", state=state)
+        onboarding.save_details(self.rider, {
+            "vehicle_type": RiderProfile.MOTORCYCLE,
+            "plate_number": "AK-2", "licence_number": "L-2",
+            "licence_expiry": date(2030, 1, 1), "address": "2 Road",
+            "next_of_kin_name": "K", "next_of_kin_phone": "080",
+            "state_id": state.id, "lga_id": lga.id})
+        onboarding.attach_document(self.rider, RiderDocument.LICENCE,
+                                   "rider-documents/abc.jpg")
+        for kind in RiderDocument.REQUIRED_KINDS:
+            if kind != RiderDocument.LICENCE:
+                onboarding.attach_document(self.rider, kind, "docs/%s.jpg" % kind)
+        onboarding.submit(self.rider)
+
+    @override_settings(MEDIA_BASE_URL="https://cdn.example.com")
+    def test_a_relative_key_is_resolved_against_the_media_base(self):
+        html = self.client.get(
+            "/dashboard/logistics/applications").content.decode()
+        self.assertIn("https://cdn.example.com/rider-documents/abc.jpg", html)
+
+    @override_settings(MEDIA_BASE_URL="https://cdn.example.com")
+    def test_the_document_is_shown_not_just_linked(self):
+        """A reviewer judging photo quality should not have to open four
+        browser tabs to do it."""
+        html = self.client.get(
+            "/dashboard/logistics/applications").content.decode()
+        self.assertIn(
+            '<img src="https://cdn.example.com/rider-documents/abc.jpg"', html)
+
+    @override_settings(MEDIA_BASE_URL="https://cdn.example.com")
+    def test_an_already_absolute_key_is_not_prefixed_twice(self):
+        """What local disk stores. Prefixing it again 404s."""
+        doc = RiderDocument.objects.get(rider=self.rider,
+                                        kind=RiderDocument.LICENCE)
+        doc.file_key = "http://localhost:8000/media/x.jpg"
+        doc.save(update_fields=["file_key"])
+        html = self.client.get(
+            "/dashboard/logistics/applications").content.decode()
+        self.assertIn("http://localhost:8000/media/x.jpg", html)
+        self.assertNotIn("cdn.example.com/http", html)
