@@ -5,12 +5,14 @@ Domain routes are delegated to each Django app. Admin/report/compat routes
 remain here, handled by the thin api/ layer.
 """
 from django.urls import include, path
+from rest_framework_simplejwt.views import TokenRefreshView
 
 from . import admin_views as av
 from . import compat_views as cv
 from . import reports_views as rv
 
 urlpatterns = [
+    path("token/refresh", TokenRefreshView.as_view()),
     # ── Domain apps ──
     path("", include("apps.geo.urls")),
     path("", include("apps.accounts.urls")),

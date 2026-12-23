@@ -333,6 +333,12 @@ def decide(reviewer, rider, approve, reason=None):
     profile.reviewed_by = reviewer
     profile.reviewed_at = timezone.now()
     profile.save()
+
+    # Outside the status change on purpose: a push that fails must not roll
+    # back a decision a reviewer has already made.
+    from api.notifications import rider_application_decided_notification
+    transaction.on_commit(lambda: rider_application_decided_notification(
+        rider, approve, profile.rejection_reason))
     return profile
 
 

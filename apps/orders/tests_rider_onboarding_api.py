@@ -5,6 +5,7 @@ a view that imported a class that does not exist still passed every test
 and returned 500 to every real rider. These call the URLs the app calls.
 """
 import io
+from unittest.mock import patch
 
 from django.contrib.auth.hashers import make_password
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -584,3 +585,91 @@ class BundleApprovalTests(TestCase):
         onboarding.decide(self.reviewer, self.rider, approve=True)
         self.assertTrue(
             RiderProfile.objects.get(user=self.rider).is_verified)
+
+
+class DecisionNotifiesTheRiderTests(TestCase):
+    """A decision the rider is never told about.
+
+    decide() changed the status and stopped. The app's own banner said
+    "you will be told as soon as this is decided", and nothing told them --
+    an approved rider sat on "Under review" until they restarted the app.
+    """
+
+    def setUp(self):
+        self.rider = User.objects.create(email="n@example.com", firstname="N",
+                                         lastname="Oti", role=Roles.RIDER,
+                                         is_active=True)
+        self.reviewer = User.objects.create(email="rev2@example.com",
+                                            firstname="R", lastname="Ev",
+                                            role=Roles.SUPER_ADMIN,
+                                            is_active=True)
+        from api.services import rider_onboarding as onboarding
+        from datetime import date
+        state = State.objects.create(name="Akwa Ibom")
+        lga = Lga.objects.create(name="Uyo", state=state)
+        onboarding.save_details(self.rider, {
+            "vehicle_type": RiderProfile.MOTORCYCLE,
+            "plate_number": "AK-9", "licence_number": "L-9",
+            "licence_expiry": date(2030, 1, 1), "address": "9 Road",
+            "next_of_kin_name": "K", "next_of_kin_phone": "080",
+            "state_id": state.id, "lga_id": lga.id})
+        for kind in RiderDocument.REQUIRED_KINDS:
+            onboarding.attach_document(self.rider, kind, f"{kind}.png")
+        onboarding.submit(self.rider)
+
+    def _decide(self, approve, reason=None):
+        """Runs the on_commit hook, which a plain TestCase would swallow."""
+        from api.services import rider_onboarding as onboarding
+        sent = []
+        with patch("api.notifications.notify",
+                   side_effect=lambda u, t, p, **k: sent.append((u, t, p))):
+            with self.captureOnCommitCallbacks(execute=True):
+                if approve:
+                    for doc in RiderDocument.objects.filter(rider=self.rider):
+                        onboarding.review_document(self.reviewer, doc.id,
+                                                   approve=True)
+                onboarding.decide(self.reviewer, self.rider, approve=approve,
+                                  reason=reason)
+        return sent
+
+    def test_approval_tells_the_rider(self):
+        sent = self._decide(approve=True)
+        self.assertEqual(len(sent), 1, "the rider was told nothing")
+        user, kind, payload = sent[0]
+        self.assertEqual(user, self.rider)
+        self.assertEqual(kind, "RiderApplicationNotification")
+
+    def test_approval_says_what_they_can_now_do(self):
+        _, _, payload = self._decide(approve=True)[0]
+        self.assertIn("go online", payload["message"])
+        self.assertEqual(payload["status"], "approved")
+
+    def test_rejection_carries_the_reason_the_reviewer_gave(self):
+        sent = self._decide(approve=False, reason="Licence photo is blurred")
+        _, _, payload = sent[0]
+        self.assertEqual(payload["message"], "Licence photo is blurred")
+        self.assertEqual(payload["status"], "rejected")
+
+    def test_the_payload_carries_the_status_for_the_app_to_route_on(self):
+        """The app reads this to send an approved rider straight to the
+        dashboard instead of waiting for its next poll."""
+        _, _, payload = self._decide(approve=True)[0]
+        self.assertEqual(payload["type"], "rider_application")
+        self.assertIn("status", payload)
+
+    def test_a_failed_push_does_not_undo_the_decision(self):
+        """A reviewer's decision must not depend on a rider's phone being
+        reachable."""
+        from api.services import rider_onboarding as onboarding
+        for doc in RiderDocument.objects.filter(rider=self.rider):
+            onboarding.review_document(self.reviewer, doc.id, approve=True)
+        with patch("api.notifications.notify",
+                   side_effect=RuntimeError("fcm down")):
+            try:
+                with self.captureOnCommitCallbacks(execute=True):
+                    onboarding.decide(self.reviewer, self.rider, approve=True)
+            except RuntimeError:
+                pass
+        profile = RiderProfile.objects.get(user=self.rider)
+        self.assertEqual(profile.onboarding_status, RiderProfile.APPROVED)
+        self.assertTrue(profile.is_verified)

@@ -446,6 +446,32 @@ def rider_job_available_notification(order):
     return sent
 
 
+def rider_application_decided_notification(rider, approved, reason=None):
+    """Tell a rider their application has been decided.
+
+    Nothing told them before: the app's own banner promised "you will be
+    told as soon as this is decided" and then the decision landed in the
+    database in silence. An approved rider sat watching "Under review"
+    until they happened to restart the app.
+
+    Carries the new status so the app can route straight to the dashboard
+    on receipt rather than waiting for the next poll.
+    """
+    if approved:
+        title = "You're approved"
+        msg = "You can go online and start taking deliveries."
+    else:
+        title = "Application not approved"
+        msg = (reason or "").strip() or (
+            "Please check your documents and send your application again.")
+    return notify(rider, "RiderApplicationNotification", {
+        "type": "rider_application",
+        "title": title,
+        "message": msg,
+        "status": "approved" if approved else "rejected",
+    }, channels=("database", "fcm"))
+
+
 def order_item_offer_notification(vendor_user, order_item, market):
     msg = f"A new order item is available for pickup at {market.name}. First to accept gets it."
     result = notify(vendor_user, "MarketOfferNotification", {
